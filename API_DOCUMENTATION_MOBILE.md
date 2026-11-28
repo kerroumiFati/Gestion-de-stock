@@ -987,6 +987,26 @@ Aucun client trouvé (ex. tournée sans arrêt) : **200 `[]`** (avant : 400 « t
 
 ---
 
+## 6 quinquies. Erreurs techniques (HTTP 500)
+
+L'utilisateur ne reçoit jamais de détail interne (type d'erreur, table, contrainte) : seulement un
+message simple et une référence.
+```json
+{"error": "Problème technique sur le serveur. Vérifiez avec le support en donnant la référence ERR-20261128-1A2B3C.",
+ "reference": "ERR-20261128-1A2B3C"}
+```
+Le détail complet (requête, utilisateur, type et message de l'erreur, traceback ; mots de passe et
+jetons masqués) est écrit dans les journaux du serveur sous la même référence :
+```
+grep -A 60 "ERR-20261128-1A2B3C" /home/gestionstock/logs/erreurs-api.log
+sudo journalctl -u gestionstock | grep -A 60 "ERR-20261128-1A2B3C"
+```
+Les erreurs prévues (400, 401, 403, 404, 409) sont inchangées : l'application les affiche sous le titre
+« À faire » avec l'explication du serveur ; les erreurs 500 sous « Problème technique » (message simple
++ référence) ; un serveur injoignable sous « Problème de connexion ».
+
+---
+
 ## 7. Checklist de déploiement
 
 Avant de déployer votre application mobile:

@@ -265,6 +265,32 @@ class ClientViewSet(TenantFilterMixin, viewsets.ModelViewSet):
     serializer_class = ClientSerializer
     permission_classes = [IsAuthenticated]
 
+    def create(self, request, *args, **kwargs):
+        """Création idempotente sur l'uuid envoyé par le téléphone.
+
+        Client créé hors connexion, envoi dont la réponse se perd (délai dépassé alors que le
+        serveur l'a déjà créé) : le téléphone renvoie le même uuid. Avant : 400 « un client avec
+        cet UUID existe déjà » à chaque nouvel essai, pour toujours, et les ventes de ce client
+        restaient bloquées sur le téléphone. Maintenant : le client déjà créé est renvoyé (200)."""
+        uuid_envoye = str(request.data.get('uuid') or '').strip()
+        if uuid_envoye:
+            # Recherche sans le filtre d'entreprise : l'uuid est aléatoire et généré par le téléphone
+            # qui a créé le client (seul lui le connaît) ; un livreur sans profil d'entreprise ne
+            # « verrait » pas le client rattaché à l'entreprise de son van.
+            existant = Client.objects.filter(uuid=uuid_envoye).first() if self._uuid_valide(uuid_envoye) else None
+            if existant is not None:
+                return Response(self.get_serializer(existant).data, status=status.HTTP_200_OK)
+        return super().create(request, *args, **kwargs)
+
+    @staticmethod
+    def _uuid_valide(valeur):
+        import uuid as _uuid
+        try:
+            _uuid.UUID(valeur)
+            return True
+        except (ValueError, AttributeError, TypeError):
+            return False
+
     def perform_create(self, serializer):
         """
         Assigner automatiquement la company de l'utilisateur connecté lors de la création

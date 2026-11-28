@@ -131,6 +131,17 @@ class ComptesClientsTests(Base):
         self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual(r.json(), [])
 
+    def test_plusieurs_tournees_sans_arret_200_liste_vide(self):
+        """Signalement : tournées 427, 428, 429 sans arrêt → 400 « tournees ou clients est requis »."""
+        ids = [TourneeMobile.objects.create(livreur=self.livreur, date_tournee=timezone.localdate() - timedelta(days=i),
+                                            numero_tournee=f'T-VIDE-{i}', statut='en_cours').id for i in range(3)]
+        r = self.api.get(f'{BASE}/comptes-clients/', {'tournees': ','.join(map(str, ids))})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json(), [])
+        # Tournées inexistantes (ex. supprimées) : liste vide aussi, pas 400
+        r = self.api.get(f'{BASE}/comptes-clients/', {'tournees': '427,428,429'})
+        self.assertEqual((r.status_code, r.json()), (200, []))
+
     def test_sans_parametre_livreur_clients_de_ses_tournees_en_cours(self):
         t = TourneeMobile.objects.create(livreur=self.livreur, date_tournee=timezone.localdate(),
                                          numero_tournee='T-2', statut='en_cours')

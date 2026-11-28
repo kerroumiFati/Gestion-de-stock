@@ -76,6 +76,9 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
     ),
+    # Erreur non prévue (500) : type + message + référence dans la réponse, détail complet
+    # (traceback, requête) dans les journaux sous la même référence. Voir API/erreurs.py.
+    'EXCEPTION_HANDLER': 'API.erreurs.gestionnaire_exceptions',
 }
 
 from datetime import timedelta
@@ -99,6 +102,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'Gestion_stock.middleware.UserLanguageMiddleware',  # Custom language middleware
     'Gestion_stock.middleware.TenantMiddleware',  # Multi-tenancy middleware
+    'API.erreurs.ErreursApiMiddleware',  # erreurs 500 des vues /API/ hors DRF : JSON + référence + journal
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -298,3 +302,38 @@ TEMPLATE_DIRS = (
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
+# ---------------------------------------------------------------------------
+# Journal des erreurs de l'API (API/erreurs.py) : chaque erreur 500 y est écrite avec sa
+# référence (ERR-AAAAMMJJ-XXXXXX), la requête et le traceback complet.
+#  - console (stderr) : visible avec « sudo journalctl -u gestionstock » ;
+#  - fichier : ERREURS_API_LOG, sinon <dossier parent de l'application>/logs/erreurs-api.log
+#    (en production : /home/gestionstock/logs/erreurs-api.log, hors du dossier déployé).
+#    5 fichiers de 5 Mo au plus (rotation automatique).
+# ---------------------------------------------------------------------------
+ERREURS_API_LOG = os.environ.get('ERREURS_API_LOG') or os.path.join(os.path.dirname(BASE_DIR), 'logs', 'erreurs-api.log')
+_handlers_erreurs = ['console_erreurs']
+try:
+    os.makedirs(os.path.dirname(ERREURS_API_LOG), exist_ok=True)
+    _fichier_erreurs_ok = os.access(os.path.dirname(ERREURS_API_LOG), os.W_OK)
+except OSError:
+    _fichier_erreurs_ok = False
+if _fichier_erreurs_ok:
+    _handlers_erreurs.append('fichier_erreurs')
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'erreur': {'format': '%(asctime)s %(levelname)s [%(name)s] %(message)s'},
+    },
+    'handlers': {
+        'console_erreurs': {'class': 'logging.StreamHandler', 'formatter': 'erreur'},
+        **({'fichier_erreurs': {
+            'class': 'logging.handlers.RotatingFileHandler', 'filename': ERREURS_API_LOG,
+            'maxBytes': 5 * 1024 * 1024, 'backupCount': 5, 'encoding': 'utf-8', 'formatter': 'erreur',
+        }} if _fichier_erreurs_ok else {}),
+    },
+    'loggers': {
+        'API.erreurs': {'handlers': _handlers_erreurs, 'level': 'ERROR', 'propagate': False},
+    },
+}

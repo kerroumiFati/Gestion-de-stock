@@ -578,7 +578,7 @@
             })
             .catch(err => {
                 console.error('[COMMANDES] Erreur chargement commandes:', err);
-                showError('Erreur lors du chargement des commandes');
+                showTechnique("les commandes n'ont pas pu être chargées.\n" + detailErreurReseau(err));
             });
     }
 
@@ -885,11 +885,11 @@
             },
             body: JSON.stringify({ statut: newStatut })
         })
-        .then(res => res.json().catch(() => ({})).then(data => ({ ok: res.ok, data })))
-        .then(({ ok, data }) => {
+        .then(lireReponse)
+        .then(({ ok, status, data, texte }) => {
             if (!ok) {
                 // Refus du serveur (ex. stock du van insuffisant, commande déjà livrée) : on l'affiche
-                showError(data.error || data.detail || 'Changement de statut refusé');
+                afficherRefus(status, data, "le statut n'a pas pu être changé.", texte);
                 loadCommandes();
                 return;
             }
@@ -903,7 +903,7 @@
         })
         .catch(err => {
             console.error('Erreur:', err);
-            showError('Erreur lors du changement de statut');
+            showTechnique("le statut n'a pas pu être changé.\n" + detailErreurReseau(err));
         });
     }
 
@@ -1288,31 +1288,108 @@
 
     // Message en haut à droite (les messages peuvent contenir du HTML, ex. numéro de
     // transfert : une alerte du navigateur affichait les balises telles quelles).
-    function showToast(message, ok) {
+    // Trois sortes de messages, pour que l'utilisateur sache tout de suite de quoi il s'agit :
+    // - 'ok'        (vert)   : opération réussie ;
+    // - 'action'    (orange) : « À faire » — une information manque ou une règle n'est pas
+    //                          respectée (saisie, configuration, stock…) : ce n'est PAS une panne ;
+    // - 'technique' (rouge)  : problème technique (serveur injoignable, erreur interne) : message
+    //                          simple + référence ; le détail est dans les journaux du serveur.
+    // Avant : tout ce qui n'était pas un succès s'affichait en rouge, comme une erreur.
+    function showToast(message, sorte) {
         let zone = document.getElementById('cmd-toasts');
         if (!zone) {
             zone = document.createElement('div');
             zone.id = 'cmd-toasts';
-            zone.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2000;max-width:420px';
+            zone.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2000;max-width:440px';
             document.body.appendChild(zone);
         }
+        const styles = {
+            ok:        { cls: 'alert-success', icone: 'fa-check-circle', titre: '' },
+            action:    { cls: 'alert-warning', icone: 'fa-hand-point-right', titre: 'À faire : ' },
+            technique: { cls: 'alert-danger',  icone: 'fa-exclamation-circle', titre: 'Problème technique : ' },
+        };
+        const st = styles[sorte] || styles.action;
         const t = document.createElement('div');
-        t.className = 'alert ' + (ok ? 'alert-success' : 'alert-danger') + ' shadow';
+        t.className = 'alert ' + st.cls + ' shadow cmd-toast-' + sorte;
         t.style.cssText = 'margin-bottom:8px;white-space:pre-line';
-        t.innerHTML = '<i class="fa ' + (ok ? 'fa-check-circle' : 'fa-exclamation-triangle') + '"></i> ' + message;
+        t.innerHTML = '<i class="fa ' + st.icone + '"></i> ' + (st.titre ? '<strong>' + st.titre + '</strong>' : '') + message;
         zone.appendChild(t);
-        setTimeout(() => t.remove(), ok ? 6000 : 9000);
+        setTimeout(() => t.remove(), sorte === 'ok' ? 6000 : 12000);
+    }
+
+    function texteSur(message) {
+        // Texte brut (peut reprendre des noms saisis par les utilisateurs)
+        const d = document.createElement('div');
+        d.textContent = String(message == null ? '' : message);
+        return d.innerHTML;
     }
 
     function showSuccess(message) {
-        showToast(message, true);
+        showToast(message, 'ok');
     }
 
+    // Saisie incomplète, règle non respectée, configuration à corriger : « À faire » (orange)
     function showError(message) {
-        // Erreurs : texte brut (peuvent reprendre des noms saisis par les utilisateurs)
-        const d = document.createElement('div');
-        d.textContent = String(message == null ? '' : message);
-        showToast(d.innerHTML, false);
+        showToast(texteSur(message), 'action');
+    }
+
+    // Vraie erreur : serveur injoignable ou erreur interne (rouge), avec l'erreur réelle
+    function showTechnique(message) {
+        showToast(texteSur(message), 'technique');
+    }
+
+    // Erreur technique (HTTP 5xx) : message SIMPLE pour l'utilisateur, jamais le détail interne.
+    // Le serveur donne une référence (ERR-AAAAMMJJ-XXXXXX) : le détail complet est dans ses journaux.
+    // Le contenu brut de la réponse va seulement dans la console du navigateur (pour le support).
+    function detailErreurHttp(status, texte, data) {
+        console.error('[Erreur serveur] HTTP ' + status, (data && Object.keys(data).length) ? data : texte);
+        const ref = data && data.reference ? data.reference : '';
+        return ref
+            ? 'Problème technique sur le serveur. Vérifiez avec le support en donnant la référence ' + ref + '.'
+            : 'Problème de connexion ou problème technique sur le serveur. Vérifiez avec le support.';
+    }
+    // Serveur injoignable ou autre problème : message simple, détail en console
+    function detailErreurReseau(err) {
+        console.error('[Erreur réseau ou autre]', err);
+        return 'Problème de connexion ou autre problème technique. Vérifiez votre connexion internet ; si le problème continue, vérifiez avec le support.';
+    }
+
+    // Message lisible d'une réponse du serveur : {error|detail|message} ou erreurs par champ
+    function messageServeur(data, defaut) {
+        if (data && typeof data === 'object') {
+            if (data.error || data.detail || data.message) return String(data.error || data.detail || data.message);
+            const parties = [];
+            Object.keys(data).forEach(k => {
+                if (k.startsWith('__')) return;
+                const v = data[k];
+                if (Array.isArray(v) && v.length && v[0] && typeof v[0] === 'object') {
+                    v.forEach((x, i) => { if (x && Object.keys(x).length) parties.push('Ligne ' + (i + 1) + ' : ' + messageServeur(x, '')); });
+                } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+                    parties.push(messageServeur(v, ''));
+                } else {
+                    parties.push((k === 'non_field_errors' ? '' : k + ' : ') + (Array.isArray(v) ? v.join(' ') : v));
+                }
+            });
+            const txt = parties.filter(Boolean).join('\n');
+            if (txt) return txt;
+        }
+        return defaut;
+    }
+
+    // Refus du serveur : 4xx = « À faire » (le serveur explique quoi corriger) ;
+    // 5xx = erreur, affichée telle quelle (code HTTP + message ou page d'erreur du serveur)
+    function afficherRefus(status, data, defaut, texte) {
+        if (!status || status >= 500) showTechnique(defaut + '\n' + detailErreurHttp(status, texte, data));
+        else showError(messageServeur(data, defaut));
+    }
+
+    // Lit une réponse : JSON si possible, en gardant le texte brut (page d'erreur 500)
+    function lireReponse(res) {
+        return res.text().then(texte => {
+            let data = {};
+            try { data = JSON.parse(texte); } catch (e) { /* page HTML */ }
+            return { ok: res.ok, status: res.status, data: data || {}, texte };
+        });
     }
 
     // === Affectation Livreur ===
@@ -1472,7 +1549,8 @@
             },
             body: JSON.stringify({ livreur_id: parseInt(newLivreur), entrepot_source_id: parseInt(entrepotSource) })
         })
-        .then(res => res.json())
+        .then(lireReponse)
+        .then(r => { const data = r.data || {}; data.__status = r.status; data.__texte = r.texte; return data; })
         .then(data => {
             if (data.success) {
                 // Succès : stock transféré au van du livreur
@@ -1554,14 +1632,14 @@
                         alert(rupturesText + '\nChoisissez un autre entrepôt source, faites un transfert, ou ajustez les quantités de la commande.');
                     }
                 } else {
-                    // Autre erreur
-                    showError(data.message || 'Erreur lors de l\'affectation du livreur');
+                    // Autre refus (dépôt non choisi, livreur sans van…) ou vraie panne (5xx)
+                    afficherRefus(data.__status, data, "l'affectation n'a pas pu être faite.", data.__texte);
                 }
             }
         })
         .catch(err => {
             console.error('Erreur:', err);
-            showError('Erreur lors de l\'affectation du livreur');
+            showTechnique("l'affectation n'a pas pu être faite.\n" + detailErreurReseau(err));
         });
     }
 
@@ -2004,12 +2082,18 @@
                         if (err.lignes) {
                             console.error('[COMMANDE EDIT] Erreurs sur les lignes:', err.lignes);
                         }
-                        throw new Error('Erreur API: ' + JSON.stringify(err, null, 2));
+                        // Refus expliqué par le serveur : message lisible (avant : JSON brut)
+                        const refus = new Error(messageServeur(err, "la commande n'a pas pu être modifiée."));
+                        refus.status = res.status;
+                        throw refus;
                     } catch(e) {
-                        if (e.message.includes('Erreur API:')) {
+                        if (e.status) {
                             throw e;
                         }
-                        throw new Error('Erreur serveur: ' + text);
+                        // Réponse non JSON (page d'erreur du serveur) : erreur, affichée telle quelle
+                        const panne = new Error("la commande n'a pas pu être modifiée.\n" + detailErreurHttp(res.status, text, null));
+                        panne.status = res.status || 500;
+                        throw panne;
                     }
                 });
             }
@@ -2026,7 +2110,8 @@
             console.error('[COMMANDE EDIT] ===== ERREUR =====');
             console.error('[COMMANDE EDIT] Message:', err.message);
             console.error('[COMMANDE EDIT] Stack:', err.stack);
-            showError('Erreur: ' + err.message);
+            if (err.status && err.status < 500) showError(err.message);
+            else showTechnique(err.status ? err.message : "la commande n'a pas pu être modifiée.\n" + detailErreurReseau(err));
         });
     }
 

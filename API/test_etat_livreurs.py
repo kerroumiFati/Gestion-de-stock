@@ -1,4 +1,7 @@
-"""Tests de l'état des livreurs (API/etat_livreurs.py) : net, écart, à contrôler."""
+"""Tests de l'état des livreurs (API/etat_livreurs.py) : net, écart, à contrôler.
+
+Mis à jour : les espèces attendues viennent des ventes réellement enregistrées (calcul du
+serveur), et non plus du total déclaré dans le rapport de caisse."""
 from datetime import date
 from decimal import Decimal
 
@@ -7,7 +10,8 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from .etat_livreurs import calculer_etat_livreurs
-from .distribution_models import LivreurDistribution, RapportCaisseMobile, TourneeMobile
+from .distribution_models import LivreurDistribution, RapportCaisseMobile, TourneeMobile, VenteTourneeMobile
+from .models import Client
 
 DEBUT, FIN = date(2026, 9, 1), date(2026, 9, 30)
 
@@ -26,6 +30,14 @@ class EtatLivreursTests(TestCase):
                                          numero_tournee=f'T{self._n}', statut=statut)
         if rapport is not None:
             fonds, especes, depenses, reel, statut_r = rapport
+            # Les espèces attendues sont calculées par le SERVEUR à partir des ventes réellement
+            # enregistrées (RapportCaisseMobile.especes_calculees), pas du chiffre déclaré par le
+            # téléphone : on enregistre donc une vraie vente en espèces de ce montant.
+            if Decimal(especes) > 0:
+                client, _ = Client.objects.get_or_create(nom='Client test', defaults={'prenom': '', 'telephone': '0'})
+                VenteTourneeMobile.objects.create(tournee=t, client=client, numero_vente=f'VT-{self._n}',
+                                                  type_paiement='especes', montant_total=Decimal(especes),
+                                                  montant_paye=Decimal(especes))
             r = RapportCaisseMobile(tournee=t, fonds_depart=Decimal(fonds), total_especes=Decimal(especes),
                                     carburant=Decimal(depenses), solde_final_reel=Decimal(reel), statut=statut_r)
             r.calculer_totaux()   # calcule théorique et écart, et enregistre

@@ -926,7 +926,8 @@ class LivreurViewSet(viewsets.ModelViewSet):
             # erreur (avant : 404, 386 erreurs dans les journaux le 28/11 avant l'affectation des
             # vans). `sans_van` : l'application installée affiche alors « Aucun van affecté » ;
             # `statistiques` à zéro : l'écran Stock du van les lit sans condition.
-            message = "Ce livreur n'a pas de van assigné"
+            message = ("Ce livreur n'a pas de van assigné : demandez au bureau de vous en "
+                       "assigner un (Livreurs → Modifier → « Van/Entrepôt assigné »).")
             return Response({
                 'a_van': False,
                 'sans_van': True,

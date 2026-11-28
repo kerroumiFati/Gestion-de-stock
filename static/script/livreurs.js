@@ -117,7 +117,7 @@ function livreursChargerListe() {
                         </td>
                     </tr>
                 `;
-                showMessage('Erreur lors du chargement des livreurs', 'error');
+                showMessage("la liste des livreurs n'a pas pu être chargée.\n" + detailErreurReseau(error), 'technique');
             } else {
                 console.warn('Element livreurs-tbody not found, skipping error display');
             }
@@ -287,7 +287,7 @@ function livLoadLivreurData(id) {
         })
         .catch(error => {
             console.error('Erreur:', error);
-            showMessage('Erreur lors du chargement des données', 'error');
+            showMessage("la fiche du livreur n'a pas pu être chargée.\n" + detailErreurReseau(error), 'technique');
         });
 }
 
@@ -308,7 +308,7 @@ function livMessageErreur(result, status) {
         }).filter(Boolean);
         if (parties.length) return parties.join(' — ');
     }
-    return `Erreur lors de l'enregistrement (HTTP ${status})`;
+    return "le livreur n'a pas pu être enregistré.";
 }
 
 function livSetupFormHandlers() {
@@ -374,8 +374,12 @@ function livSetupFormHandlers() {
             body: JSON.stringify(data)
         })
         // Réponse non JSON (page d'erreur 500) : ne pas la confondre avec une erreur réseau
-        .then(response => response.json().catch(() => null).then(result => ({ ok: response.ok, status: response.status, result })))
-        .then(({ ok, status, result }) => {
+        .then(response => response.text().then(texte => {
+            let result = null;
+            try { result = JSON.parse(texte); } catch (e) { /* page d'erreur HTML */ }
+            return { ok: response.ok, status: response.status, result, texte };
+        }))
+        .then(({ ok, status, result, texte }) => {
             console.log('[LIVREURS] Réponse du serveur:', status, result);
 
             if (!ok) {
@@ -386,7 +390,9 @@ function livSetupFormHandlers() {
                 // l'utilisateur ce qui bloquait.
                 // Erreurs par champ (ex. matricule déjà utilisé) affichées en clair ; avant :
                 // « Erreur lors de l'enregistrement (HTTP 400) » sans dire ce qui bloquait.
-                showMessage(livMessageErreur(result, status), 'error');
+                // 4xx : le serveur explique quoi corriger (« À faire ») ; 5xx : vraie panne
+                if (status >= 500) showMessage("le livreur n'a pas pu être enregistré.\n" + detailErreurHttp(status, texte, result), 'technique');
+                else showMessage(livMessageErreur(result, status), 'action');
                 return;
             }
 
@@ -404,7 +410,7 @@ function livSetupFormHandlers() {
         })
         .catch(error => {
             console.error('Erreur:', error);
-            showMessage('Erreur lors de l\'enregistrement', 'error');
+            showMessage("le livreur n'a pas pu être enregistré.\n" + detailErreurReseau(error), 'technique');
         })
         .finally(() => {
             form.dataset.envoiEnCours = '';
@@ -442,15 +448,22 @@ function deleteLivreur(id) {
         // Le backend renvoie un message explicite en 409 quand le livreur a encore des
         // commandes rattachées (ProtectedError) : le lire au lieu d'un message générique,
         // sinon l'utilisateur ne sait jamais pourquoi la suppression échoue.
-        return response.json()
-            .catch(() => ({}))
-            .then(body => {
-                throw new Error(body.error || body.detail || 'Erreur lors de la suppression');
+        return response.text()
+            .then(texte => {
+                let body = {};
+                try { body = JSON.parse(texte) || {}; } catch (e) { /* page d'erreur HTML */ }
+                const refus = response.status < 500;   // ex. 409 : commandes encore rattachées
+                const e = new Error(refus ? (body.error || body.detail || "le livreur n'a pas pu être supprimé.")
+                                          : "le livreur n'a pas pu être supprimé.\n" + detailErreurHttp(response.status, texte, body));
+                e.refus = refus;
+                e.http = true;
+                throw e;
             });
     })
     .catch(error => {
         console.error('Erreur:', error);
-        showMessage(error.message || 'Erreur lors de la suppression', 'error');
+        if (error.refus) showMessage(error.message, 'action');
+        else showMessage(error.http ? error.message : "le livreur n'a pas pu être supprimé.\n" + detailErreurReseau(error), 'technique');
     });
 }
 
@@ -471,7 +484,7 @@ function toggleDisponibilite(id, disponible) {
     })
     .catch(error => {
         console.error('Erreur:', error);
-        showMessage('Erreur lors de la mise à jour', 'error');
+        showMessage("la disponibilité n'a pas pu être changée.\n" + detailErreurReseau(error), 'technique');
     });
 }
 
@@ -490,7 +503,7 @@ function createAccount(id) {
     })
     .then(response => {
         if (response.status === 403) {
-            throw new Error('Vous devez être administrateur pour créer un compte');
+            const e = new Error('seul un administrateur peut créer un compte.'); e.refus = true; throw e;
         }
         return response.json();
     })
@@ -506,7 +519,8 @@ function createAccount(id) {
     })
     .catch(error => {
         console.error('Erreur:', error);
-        showMessage(error.message || 'Erreur lors de la création du compte', 'error');
+        if (error.refus) showMessage(error.message, 'action');
+        else showMessage("le compte n'a pas pu être créé.\n" + detailErreurReseau(error), 'technique');
     });
 }
 
@@ -525,11 +539,11 @@ function resetPassword(id) {
     })
     .then(response => {
         if (response.status === 403) {
-            throw new Error('Vous devez être administrateur pour réinitialiser un mot de passe');
+            const e = new Error('seul un administrateur peut réinitialiser un mot de passe.'); e.refus = true; throw e;
         }
         if (response.status === 400) {
             return response.json().then(data => {
-                throw new Error(data.error || 'Ce livreur n\'a pas de compte utilisateur. Créez d\'abord un compte.');
+                const e = new Error(data.error || "ce livreur n'a pas de compte utilisateur : créez d'abord un compte."); e.refus = true; throw e;
             });
         }
         return response.json();
@@ -544,7 +558,8 @@ function resetPassword(id) {
     })
     .catch(error => {
         console.error('Erreur:', error);
-        showMessage(error.message || 'Erreur lors de la réinitialisation du mot de passe', 'error');
+        if (error.refus) showMessage(error.message, 'action');
+        else showMessage("le mot de passe n'a pas pu être réinitialisé.\n" + detailErreurReseau(error), 'technique');
     });
 }
 
@@ -738,24 +753,55 @@ function showMessage(message, type) {
         box-shadow: 0 4px 6px rgba(0, 0, 0, 0.2);
     `;
 
+    // Trois sortes de messages (avant : tout ce qui n'était pas un succès en rouge, comme une panne) :
+    // - 'success'               (vert)   : opération réussie ;
+    // - 'action' (ou 'error')   (orange) : « À faire » — saisie, règle ou configuration à corriger ;
+    // - 'technique'             (rouge)  : problème technique : message simple + référence ;
+    //                                       le détail est dans les journaux du serveur.
+    if (type === 'error') type = 'action';
+    notification.style.maxWidth = '440px';
+    notification.style.whiteSpace = 'pre-line';
     if (type === 'success') {
         notification.style.background = '#10b981';
-    } else if (type === 'error') {
+        notification.textContent = message;
+    } else if (type === 'action') {
+        notification.style.background = '#fef3c7';
+        notification.style.color = '#78350f';
+        notification.style.border = '1px solid #f59e0b';
+        notification.textContent = '👉 À faire : ' + message;
+    } else if (type === 'technique') {
         notification.style.background = '#ef4444';
+        notification.textContent = '❌ Problème technique : ' + message;
     } else {
         notification.style.background = '#3b82f6';
+        notification.textContent = message;
     }
-
-    notification.textContent = message;
+    notification.className = 'liv-message liv-message-' + type;
     document.body.appendChild(notification);
 
-    // Supprimer après 3 secondes
+    // Supprimer après quelques secondes (plus longtemps quand il y a quelque chose à lire et à faire)
     setTimeout(() => {
         notification.style.animation = 'slideOut 0.3s ease-out';
         setTimeout(() => {
-            document.body.removeChild(notification);
+            if (notification.parentNode) notification.parentNode.removeChild(notification);
         }, 300);
-    }, 3000);
+    }, type === 'success' ? 3000 : 10000);
+}
+
+// Erreur technique (HTTP 5xx) : message SIMPLE pour l'utilisateur, jamais le détail interne.
+// Le serveur donne une référence (ERR-AAAAMMJJ-XXXXXX) : le détail complet est dans ses journaux.
+// Le contenu brut de la réponse va seulement dans la console du navigateur (pour le support).
+function detailErreurHttp(status, texte, data) {
+    console.error('[Erreur serveur] HTTP ' + status, (data && Object.keys(data).length) ? data : texte);
+    const ref = data && data.reference ? data.reference : '';
+    return ref
+        ? 'Problème technique sur le serveur. Vérifiez avec le support en donnant la référence ' + ref + '.'
+        : 'Problème de connexion ou problème technique sur le serveur. Vérifiez avec le support.';
+}
+// Serveur injoignable ou autre problème : message simple, détail en console
+function detailErreurReseau(err) {
+    console.error('[Erreur réseau ou autre]', err);
+    return 'Problème de connexion ou autre problème technique. Vérifiez votre connexion internet ; si le problème continue, vérifiez avec le support.';
 }
 
 // Fonction pour obtenir le cookie CSRF

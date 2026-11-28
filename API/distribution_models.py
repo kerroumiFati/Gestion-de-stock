@@ -787,7 +787,7 @@ class CommandeClient(models.Model):
             print(f"[AFFECTER METHOD] ERREUR: Livreur sans van")
             return {
                 'success': False,
-                'message': f'Le livreur {livreur.nom} n\'a pas de van assigné',
+                'message': f"Le livreur {livreur.nom} n'a pas de van assigné. Pour corriger : Livreurs → Modifier → « Van/Entrepôt assigné ».",
                 'transfert': None,
                 'ruptures': []
             }
@@ -853,7 +853,9 @@ class CommandeClient(models.Model):
             details = ' ; '.join(f"{r['produit']} : {r['detail']}" for r in ruptures)
             return {
                 'success': False,
-                'message': f"Stock insuffisant dans {entrepot_source.name}. {details}",
+                'message': (f"Stock insuffisant dans {entrepot_source.name}. {details} "
+                            "Pour corriger : choisissez un autre dépôt source, faites un transfert "
+                            "vers ce dépôt, ou réduisez les quantités de la commande."),
                 'transfert': None,
                 'ruptures': ruptures
             }
@@ -963,7 +965,7 @@ class CommandeClient(models.Model):
         if not van:
             return {
                 'success': False,
-                'message': f'Le livreur {self.livreur.nom} n\'a pas de van assigné',
+                'message': f"Le livreur {self.livreur.nom} n'a pas de van assigné. Pour corriger : Livreurs → Modifier → « Van/Entrepôt assigné ».",
                 'mouvements': []
             }
 
@@ -1007,7 +1009,8 @@ class CommandeClient(models.Model):
                         raise ValueError(
                             f"Stock insuffisant dans le van {van.name} pour "
                             f"{ligne.produit.designation} : disponible {stock_van.quantity}, "
-                            f"demandé {quantite_a_deduire}."
+                            f"demandé {quantite_a_deduire}. Pour corriger : chargez le van "
+                            f"(transfert de stock depuis le dépôt) ou livrez une quantité plus petite."
                         )
 
                     # Décrémenter le stock du van
