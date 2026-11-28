@@ -265,6 +265,9 @@ class LivreurDetailSerializer(LivreurSerializer):
 class ArretTourneeSerializer(serializers.ModelSerializer):
     """Serializer pour ArretTournee"""
     client_nom = serializers.CharField(source='client.nom', read_only=True)
+    # Description du client (champ « prénom », ex. « ahmed » pour « MINI market ») : le téléphone
+    # l'affiche pour distinguer deux clients de même nom
+    client_prenom = serializers.CharField(source='client.prenom', read_only=True, default='')
     client_adresse = serializers.CharField(source='client.adresse', read_only=True)
     client_telephone = serializers.CharField(source='client.telephone', read_only=True)
     client_code = serializers.SerializerMethodField()
@@ -280,7 +283,7 @@ class ArretTourneeSerializer(serializers.ModelSerializer):
     class Meta:
         model = ArretTourneeMobile
         fields = [
-            'id', 'tournee', 'client', 'client_nom', 'client_code',
+            'id', 'tournee', 'client', 'client_nom', 'client_prenom', 'client_code',
             'client_adresse', 'client_telephone',
             'client_lat', 'client_lng',
             'ordre_passage', 'statut',

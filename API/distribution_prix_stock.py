@@ -92,7 +92,7 @@ class TarifsMobile:
     (même règle que l'ancien calcul de stock_van).
     """
 
-    def __init__(self, company=None, produits=None, avec_promotions=True):
+    def __init__(self, company=None, produits=None, avec_promotions=True, tout_voir=False):
         from .models import CodePrix, PrixProduit, TypePrix, Promotion, Categorie
         today = timezone.localdate()
         now = timezone.now()
@@ -122,6 +122,10 @@ class TarifsMobile:
             promos = Promotion.objects.filter(statut='active', date_fin__gte=now)
             if company is not None:
                 promos = promos.filter(models.Q(company=company) | models.Q(company__isnull=True))
+            elif not tout_voir:
+                # Aucune entreprise connue : seulement les promotions partagées (avant : celles de
+                # TOUTES les entreprises). tout_voir : superutilisateur sans entreprise.
+                promos = promos.filter(company__isnull=True)
             self.promotions = list(promos.order_by('-priorite'))
             if any(p.categorie_id for p in self.promotions):
                 self._parents = dict(Categorie.objects.values_list('id', 'parent_id'))

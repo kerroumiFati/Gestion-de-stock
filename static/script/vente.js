@@ -566,11 +566,22 @@
     return Number(product.prixU || 0) || 0;
   }
 
+  // Quantité de départ : produit avec Colisage → 0 carton + 0 pièce, le vendeur saisit la quantité
+  // (avant : 1 pièce, à remettre à 0 à chaque saisie par carton) ; sans Colisage → 1 pièce.
+  function qteDepart(){
+    const p = PRODUCTS_CACHE[parseInt($('#vente_prod').val() || '0', 10)];
+    return (p && parseInt(p.unites_par_carton || 1, 10) > 1) ? '0' : '1';
+  }
+  function remettreQteDepart(){
+    $('#vente_qte').val(qteDepart());
+    if(window.CartonInput){ window.CartonInput.refresh('#vente_qte'); }
+  }
+
   function addCurrentProductLine(){
     const prodId = parseInt($('#vente_prod').val()||'0', 10);
     const qty = parseInt($('#vente_qte').val()||'0', 10);
     if(!prodId){ alert('Veuillez choisir un produit'); return; }
-    if(!qty || qty <= 0){ alert('Quantité invalide'); return; }
+    if(!qty || qty <= 0){ alert('Saisissez la quantité (cartons et / ou pièces).'); return; }
     const p = PRODUCTS_CACHE[prodId];
     if(!p){ alert('Produit introuvable en cache, réessayez.'); return; }
 
@@ -610,7 +621,7 @@
             existingLine.prixU_snapshot = prixOriginal;
           }
 
-          $('#vente_qte').val('1');
+          remettreQteDepart();
           $('#vente_prix').val('');
           $('#promo_info').hide().empty();
           renderLines();
@@ -618,7 +629,7 @@
         .fail(function(){
           // En cas d'erreur, juste mettre à jour la quantité
           existingLine.quantite = newQty;
-          $('#vente_qte').val('1');
+          remettreQteDepart();
           $('#vente_prix').val('');
           renderLines();
         });
@@ -654,7 +665,7 @@
           }
 
           LINES.push(line);
-          $('#vente_qte').val('1');
+          remettreQteDepart();
           $('#vente_prix').val('');
           $('#promo_info').hide().empty();
           renderLines();
@@ -668,7 +679,7 @@
             currency: p.currency || null
           };
           LINES.push(line);
-          $('#vente_qte').val('1');
+          remettreQteDepart();
           $('#vente_prix').val('');
           renderLines();
         });
@@ -2485,6 +2496,7 @@
           const price = getBestPrice(product);
           $('#vente_prix').val(price.toFixed(2));
         }
+        remettreQteDepart();
 
         loadPromotionsForProduct(prodId).done(function(){
           displayAvailablePromotions(prodId);

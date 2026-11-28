@@ -1681,6 +1681,12 @@ class VenteTourneeViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        # Livreur / prévendeur sur son téléphone : uniquement SES ventes, même sans filtre
+        # (avant : un appel sans « ?livreur= » renvoyait les ventes de tous les livreurs)
+        from .securite_encaissements import livreur_limite_a_ses_donnees
+        moi_vente = livreur_limite_a_ses_donnees(self.request)
+        if moi_vente is not None:
+            queryset = queryset.filter(tournee__livreur=moi_vente)
         tournee_id = self.request.query_params.get('tournee')
 
         if tournee_id:
@@ -2005,6 +2011,12 @@ class CommandeClientViewSet(viewsets.ModelViewSet):
         logger = logging.getLogger(__name__)
 
         queryset = super().get_queryset()
+        # Livreur / prévendeur sur son téléphone : uniquement SES commandes — celles qu'il a prises
+        # (« passée par », même affectées depuis à un autre livreur) et celles qu'il doit livrer.
+        from .securite_encaissements import livreur_limite_a_ses_donnees
+        moi = livreur_limite_a_ses_donnees(self.request)
+        if moi is not None:
+            queryset = queryset.filter(Q(passee_par=moi) | Q(livreur=moi))
         initial_count = queryset.count()
 
         # Option pour désactiver le filtre company (utile pour l'interface web)
@@ -3912,6 +3924,7 @@ class SyncViewSet(viewsets.ViewSet):
                     'tournee_id': str(t.id),
                     'client_id': str(a.client_id) if a.client_id else None,
                     'client_nom': (cl.nom if cl else '') or 'Client',
+                    'client_prenom': (cl.prenom if cl else '') or None,
                     'client_tel': (cl.telephone if cl else None) or None,
                     'adresse': (cl.adresse if cl else '') or '',
                     'lat': float(cl.lat) if cl and cl.lat is not None else (float(a.latitude) if a.latitude is not None else None),
@@ -4069,7 +4082,7 @@ class ProduitMobileViewSet(viewsets.ReadOnlyModelViewSet):
         context = super().get_serializer_context()
         company, tout_voir = self._company()
         context['stock_map'] = stock_depot_par_produit(company, tout_voir)
-        context['tarifs'] = TarifsMobile(company=company, produits=self.get_queryset().values('id'))
+        context['tarifs'] = TarifsMobile(company=company, produits=self.get_queryset().values('id'), tout_voir=tout_voir)
         return context
 
 
@@ -4609,7 +4622,11 @@ class ComptesClientsAPIView(APIView):
         ids.discard(None)
         if not ids:
             return Response([])
-        return Response([compte(cl) for cl in Client.objects.filter(pk__in=ids).order_by('nom', 'prenom')])
+        # Seulement les clients de l'entreprise de l'utilisateur (ou rattachés au livreur connecté) ;
+        # avant : n'importe quel client du serveur, quelle que soit son entreprise
+        from API.securite_encaissements import client_autorise
+        clients = [cl for cl in Client.objects.filter(pk__in=ids).order_by('nom', 'prenom') if client_autorise(request, cl)]
+        return Response([compte(cl) for cl in clients])
 
 
 class EncaisserCompteClientAPIView(APIView):

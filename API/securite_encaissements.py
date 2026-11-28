@@ -18,6 +18,29 @@ def company_connectee(request):
     return getattr(request, 'company', None) or SystemConfig.company_of_user(request.user)
 
 
+def livreur_limite_a_ses_donnees(request):
+    """Livreur / prévendeur qui ne doit recevoir que SES données (commandes prises ou à livrer,
+    ventes), ou None. Concerne le compte d'un livreur connecté depuis le TÉLÉPHONE (jeton JWT),
+    ou depuis le web s'il n'est pas administrateur. Les comptes du bureau et les superutilisateurs
+    ne sont pas limités. Avant : rien n'était vérifié côté serveur ; le téléphone demandait
+    « mes commandes », mais un appel sans filtre renvoyait celles de toute l'entreprise."""
+    user = getattr(request, 'user', None)
+    if user is None or not getattr(user, 'is_authenticated', False) or getattr(user, 'is_superuser', False):
+        return None
+    moi = livreur_connecte(user)
+    if moi is None:
+        return None
+    via_telephone = False
+    try:
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+        via_telephone = isinstance(getattr(request, 'successful_authenticator', None), JWTAuthentication)
+    except Exception:
+        pass
+    if via_telephone or not getattr(user, 'is_staff', False):
+        return moi
+    return None
+
+
 def livreur_connecte(user):
     if not getattr(user, 'is_authenticated', False):
         return None
