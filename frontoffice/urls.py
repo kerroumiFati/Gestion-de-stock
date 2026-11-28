@@ -41,7 +41,8 @@ urlpatterns = [
     path('admindash/commandes-mobile/', login_required(views.commandes_clients_mobile_page), name='commandes_clients_mobile'),
     path('admindash/visites-clients/', login_required(views.visites_clients_page), name='visites_clients_page'),
     path('livreur/app/', login_required(views.livreur_app_page), name='livreur_app'),
-    path('produits/', views.produit_all, name='produits'),
+    # (ancienne page « /produits/ » supprimée : plus utilisée, plantait (lien addProduit inexistant)
+    #  et listait tout le catalogue sans connexion)
     path('caisse/', views.caisse, name='caisse'),
     path('test-translation/', test_translation, name='test-translation'),
     path('page/<str:name>/', views.page, name='page'),
