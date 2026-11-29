@@ -42,10 +42,13 @@
         document.getElementById(tab + '-tab').classList.add('active');
     };
 
-    // Drag & Drop
+    // Drag & Drop : branché à chaque ouverture de la page (redirect.js n'exécute ce script
+    // qu'une fois ; avant, les zones de dépôt ne marchaient plus quand on revenait sur Import)
+    function brancherGlisserDeposer() {
     ['products', 'categories', 'fournisseurs', 'clients', 'pricelists', 'solde_client'].forEach(type => {
         const zone = document.getElementById('uploadZone' + capitalize(type));
-        if (!zone) return;
+        if (!zone || zone.dataset.ddInit) return;
+        zone.dataset.ddInit = '1';
 
         ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
             zone.addEventListener(eventName, preventDefaults, false);
@@ -75,6 +78,9 @@
             }
         }
     });
+    }
+    brancherGlisserDeposer();
+    document.addEventListener('fragment:loaded', brancherGlisserDeposer);
 
     // Sélection de fichier
     window.handleFileSelect = function(input, type) {

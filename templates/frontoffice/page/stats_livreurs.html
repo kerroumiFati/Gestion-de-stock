@@ -687,13 +687,9 @@
     let paiementsChart = null;
     let selectedDay = null;
 
-    // Initialisation
-    document.addEventListener('DOMContentLoaded', initStatsLivreurs);
-    document.addEventListener('fragment:loaded', function(e) {
-        if (e.detail.name === 'stats_livreurs') {
-            initStatsLivreurs();
-        }
-    });
+    // Initialisation : ce script est ré-exécuté à chaque ouverture de l'écran ; un seul lancement
+    // (voir la fin du script). Avant : DOMContentLoaded + fragment:loaded + lancement direct, et un
+    // écouteur de plus à chaque ouverture -> toutes les statistiques chargées 2, 3, 4 fois…
 
     function initStatsLivreurs() {
         // Définir les dates par défaut (ce mois)
@@ -1276,8 +1272,10 @@
         link.click();
     }
 
-    // Initialiser si la page est déjà chargée
-    if (document.readyState === 'complete' || document.readyState === 'interactive') {
+    // Initialiser une seule fois par ouverture
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initStatsLivreurs, { once: true });
+    } else {
         setTimeout(initStatsLivreurs, 100);
     }
 

@@ -1,7 +1,7 @@
 {% load static %}
 {% load i18n %}
 <script src="{% static 'script/bon_livraison.js' %}?v=ct1" type="text/javascript"></script>
-<script src="{% static 'script/vente.js' %}?v=ct5" type="text/javascript"></script>
+<script src="{% static 'script/vente.js' %}?v=ct6" type="text/javascript"></script>
 
 <style>
 /* ==================== AMÉLIORATIONS PROFESSIONNELLES ==================== */
@@ -487,6 +487,9 @@ label {
                 <option value="draft">{% trans "Brouillons" %}</option>
                 <option value="completed">{% trans "Finalisées" %}</option>
               </select>
+            </div>
+            <div class="col-sm-8 d-flex align-items-end justify-content-end">
+              <small class="text-muted" id="ventes_periode_info"></small>
             </div>
           </div>
           <div class="table-responsive">

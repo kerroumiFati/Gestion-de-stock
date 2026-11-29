@@ -1073,6 +1073,16 @@ class TourneeViewSet(viewsets.ModelViewSet):
         # Nouveau paramètre: inclure les tournées actives (non terminées)
         actives_only = self.request.query_params.get('actives_only', 'false').lower() == 'true'
 
+        # ?depuis=AAAA-MM-JJ (écran Tournées) : planifiées / en cours quelle que soit la date +
+        # toutes celles depuis ce jour (avant : tout l'historique à chaque ouverture).
+        depuis = self.request.query_params.get('depuis')
+        if depuis:
+            from django.db.models import Q as _Qd
+            from django.utils.dateparse import parse_date
+            _jour = parse_date(str(depuis))
+            if _jour:
+                queryset = queryset.filter(_Qd(date_tournee__gte=_jour) | _Qd(statut__in=['planifiee', 'en_cours']))
+
         print(f"[TourneeViewSet] Params: livreur={livreur_id}, assigned_to={assigned_to}, actives_only={actives_only}, date_debut={date_debut}, date_fin={date_fin}")
 
         # Filtre spécial pour l'app mobile : assigned_to='me'
@@ -1292,11 +1302,12 @@ class TourneeViewSet(viewsets.ModelViewSet):
         data = []
         for tournee in tournees:
             # Calculer les statistiques de la tournée
-            arrets = tournee.arrets.all()
-            total_arrets = arrets.count()
-            arrets_livres = arrets.filter(statut='livre').count()
-            arrets_echec = arrets.filter(statut='echec').count()
-            arrets_en_attente = arrets.filter(statut='en_attente').count()
+            # Comptage en mémoire sur les arrêts déjà chargés (prefetch) : avant, 4 requêtes par tournée
+            arrets = list(tournee.arrets.all())
+            total_arrets = len(arrets)
+            arrets_livres = sum(1 for a in arrets if a.statut == 'livre')
+            arrets_echec = sum(1 for a in arrets if a.statut == 'echec')
+            arrets_en_attente = sum(1 for a in arrets if a.statut == 'en_attente')
 
             # Calculer le taux de réussite
             taux_reussite = round((arrets_livres / total_arrets) * 100, 2) if total_arrets > 0 else 0
@@ -1440,6 +1451,15 @@ class ArretTourneeViewSet(viewsets.ModelViewSet):
 
         if tournee_id:
             queryset = queryset.filter(tournee_id=tournee_id)
+
+        # Arrêts des tournées d'une période (tableau de bord) : ?date_debut= / ?date_fin=
+        from django.utils.dateparse import parse_date
+        _deb = parse_date(str(self.request.query_params.get('date_debut') or ''))
+        _fin = parse_date(str(self.request.query_params.get('date_fin') or ''))
+        if _deb:
+            queryset = queryset.filter(tournee__date_tournee__gte=_deb)
+        if _fin:
+            queryset = queryset.filter(tournee__date_tournee__lte=_fin)
 
         return queryset.select_related('tournee', 'client').order_by('ordre_passage')
 
@@ -2069,6 +2089,19 @@ class CommandeClientViewSet(viewsets.ModelViewSet):
 
         if date_fin:
             queryset = queryset.filter(date_commande__lte=date_fin)
+
+        # ?depuis=AAAA-MM-JJ (écran « Commandes clients » du bureau) : les commandes EN COURS quelle
+        # que soit leur date + toutes celles depuis ce jour. Évite de télécharger un an de commandes
+        # (plusieurs Mo) à chaque ouverture. Sans ce paramètre (téléphone) : inchangé.
+        depuis = self.request.query_params.get('depuis')
+        if depuis:
+            from django.utils.dateparse import parse_date
+            jour = parse_date(str(depuis))
+            if jour:
+                queryset = queryset.filter(
+                    Q(date_commande__date__gte=jour)
+                    | Q(statut__in=['pending', 'confirmed', 'preparing', 'ready'])
+                )
 
         return queryset.select_related('client', 'livreur', 'livreur__entrepot', 'passee_par').prefetch_related('lignes', 'lignes__produit', 'lignes__produit__conditionnements')
 
@@ -4213,44 +4246,32 @@ class StatsLivreursAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Récupérer la company de l'utilisateur
-        company = None
-        if hasattr(request.user, 'company') and request.user.company:
-            company = request.user.company
+        # Livreurs de l'entreprise de l'utilisateur (même règle que les autres écrans de distribution).
+        # Avant : request.user.company, qui n'existe pas -> aucun filtre, toutes les entreprises.
+        from .tenant import filtrer_livreurs
+        livreurs_autorises = filtrer_livreurs(LivreurDistribution.objects.all(), request).values('id')
 
-        # Filtrer les tournées
         tournees_qs = TourneeMobile.objects.filter(
             date_tournee__gte=date_debut,
-            date_tournee__lte=date_fin
+            date_tournee__lte=date_fin,
+            livreur_id__in=livreurs_autorises,
         )
-
-        if company:
-            tournees_qs = tournees_qs.filter(company=company)
-
         if livreur_id:
             tournees_qs = tournees_qs.filter(livreur_id=livreur_id)
 
-        # Filtrer les ventes
         ventes_qs = VenteTourneeMobile.objects.filter(
             date_vente__date__gte=date_debut,
-            date_vente__date__lte=date_fin
+            date_vente__date__lte=date_fin,
+            tournee__livreur_id__in=livreurs_autorises,
         )
-
-        if company:
-            ventes_qs = ventes_qs.filter(company=company)
-
         if livreur_id:
             ventes_qs = ventes_qs.filter(tournee__livreur_id=livreur_id)
 
-        # Filtrer les arrêts
         arrets_qs = ArretTourneeMobile.objects.filter(
             tournee__date_tournee__gte=date_debut,
-            tournee__date_tournee__lte=date_fin
+            tournee__date_tournee__lte=date_fin,
+            tournee__livreur_id__in=livreurs_autorises,
         )
-
-        if company:
-            arrets_qs = arrets_qs.filter(company=company)
-
         if livreur_id:
             arrets_qs = arrets_qs.filter(tournee__livreur_id=livreur_id)
 
@@ -4349,35 +4370,41 @@ class StatsLivreursAPIView(APIView):
                     'livreurs': []
                 }
 
-        # Ajouter les stats par livreur pour chaque jour
-        for jour, data in jours_data.items():
-            jour_ventes = ventes_qs.filter(date_vente__date=jour)
-            jour_arrets = arrets_qs.filter(tournee__date_tournee=jour)
-
-            livreurs_jour_ids = jour_ventes.values_list('tournee__livreur_id', flat=True).distinct()
-
-            for lid in livreurs_jour_ids:
-                try:
-                    liv = LivreurDistribution.objects.get(id=lid)
-                    liv_ventes = jour_ventes.filter(tournee__livreur_id=lid)
-                    liv_arrets = jour_arrets.filter(tournee__livreur_id=lid)
-
-                    data['livreurs'].append({
-                        'id': liv.id,
-                        'nom': liv.nom,
-                        'clients': liv_arrets.values('client').distinct().count(),
-                        'livres': liv_arrets.filter(statut='livre').count(),
-                        'echecs': liv_arrets.filter(statut='echec').count(),
-                        'especes': float(liv_ventes.filter(type_paiement='especes').aggregate(
-                            total=Sum('montant_total'))['total'] or 0),
-                        'cheques': float(liv_ventes.filter(type_paiement='cheque').aggregate(
-                            total=Sum('montant_total'))['total'] or 0),
-                        'credits': float(liv_ventes.filter(type_paiement='credit').aggregate(
-                            total=Sum('montant_total'))['total'] or 0),
-                        'total': float(liv_ventes.aggregate(total=Sum('montant_total'))['total'] or 0),
-                    })
-                except LivreurDistribution.DoesNotExist:
-                    pass
+        # Stats par livreur pour chaque jour : 2 requêtes groupées (jour, livreur).
+        # order_by() vide : sans lui, le tri par défaut des ventes s'ajoute au regroupement et donne
+        # une ligne par VENTE (livreurs en double, des milliers de requêtes).
+        ventes_jl = (ventes_qs.annotate(jour=TruncDate('date_vente'))
+                     .values('jour', 'tournee__livreur_id').order_by()
+                     .annotate(total=Sum('montant_total'),
+                               especes=Sum('montant_total', filter=Q(type_paiement='especes')),
+                               cheques=Sum('montant_total', filter=Q(type_paiement='cheque')),
+                               credits=Sum('montant_total', filter=Q(type_paiement='credit'))))
+        arrets_jl = {
+            (a['tournee__date_tournee'], a['tournee__livreur_id']): a
+            for a in arrets_qs.values('tournee__date_tournee', 'tournee__livreur_id').order_by()
+            .annotate(clients=Count('client', distinct=True),
+                      livres=Count('id', filter=Q(statut='livre')),
+                      echecs=Count('id', filter=Q(statut='echec')))
+        }
+        lignes_jl = [v for v in ventes_jl if v['jour'] in jours_data and v['tournee__livreur_id']]
+        noms = dict(LivreurDistribution.objects.filter(
+            id__in={v['tournee__livreur_id'] for v in lignes_jl}).values_list('id', 'nom'))
+        for v in sorted(lignes_jl, key=lambda x: (x['jour'], x['tournee__livreur_id'])):
+            lid = v['tournee__livreur_id']
+            if lid not in noms:
+                continue
+            a = arrets_jl.get((v['jour'], lid)) or {}
+            jours_data[v['jour']]['livreurs'].append({
+                'id': lid,
+                'nom': noms[lid],
+                'clients': a.get('clients', 0),
+                'livres': a.get('livres', 0),
+                'echecs': a.get('echecs', 0),
+                'especes': float(v['especes'] or 0),
+                'cheques': float(v['cheques'] or 0),
+                'credits': float(v['credits'] or 0),
+                'total': float(v['total'] or 0),
+            })
 
         # Convertir en liste triée par date
         par_jour = sorted(jours_data.values(), key=lambda x: x['date'])

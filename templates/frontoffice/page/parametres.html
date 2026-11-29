@@ -511,7 +511,7 @@
                         </div>
 
                         <div class="table-responsive">
-                            <table class="table table-sm table-modern">
+                            <table class="table table-sm table-modern" data-no-datatable="true">
                                 <thead>
                                     <tr>
                                         <th>{% trans "Code" %}</th>
@@ -524,6 +524,7 @@
                                 <tbody id="currencies_body"></tbody>
                             </table>
                         </div>
+                        <div id="currencies_status" class="small"></div>
                     </div>
 
                     <!-- Taux de Change -->
@@ -552,6 +553,7 @@
                                 </button>
                             </div>
                         </div>
+                        <div id="rates_status" class="small mb-2"></div>
 
                         <!-- Convertisseur -->
                         <div class="converter-section">
@@ -582,7 +584,7 @@
                         </div>
 
                         <div class="table-responsive">
-                            <table class="table table-sm table-modern">
+                            <table class="table table-sm table-modern" data-no-datatable="true">
                                 <thead>
                                     <tr>
                                         <th>De</th>
@@ -670,8 +672,12 @@
                     </div>
                     <div class="col-md-2 mb-2">
                         <label class="form-label-modern">&nbsp;</label>
+                        <input type="hidden" id="secteur_edit_id" value="">
                         <button id="add_secteur" class="btn btn-modern-success btn-sm w-100" style="height: 38px;">
-                            <i class="fa fa-plus"></i> Ajouter
+                            <i class="fa fa-plus"></i> <span id="add_secteur_text">Ajouter</span>
+                        </button>
+                        <button id="cancel_edit_secteur" class="btn btn-modern-secondary btn-sm w-100 mt-1" style="height: 38px; display: none;">
+                            <i class="fa fa-times"></i> Annuler
                         </button>
                     </div>
                 </div>
@@ -875,6 +881,45 @@
     });
   }
 
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(ch){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];
+    });
+  }
+
+  // Refus du serveur : 4xx = « À faire » (le serveur explique quoi corriger) ; 5xx / réseau =
+  // vraie panne : message générique + référence (jamais de détail interne).
+  function lireRefus(xhr, defaut){
+    const st = xhr && xhr.status;
+    const j = (xhr && xhr.responseJSON) || {};
+    if(!st || st >= 500){
+      const msg = (j && j.error && j.reference) ? j.error
+        : 'Problème technique sur le serveur. Réessayez ; si cela continue, contactez le support' + (j && j.reference ? ' en donnant la référence ' + j.reference : '') + '.';
+      return { action: false, msg: msg };
+    }
+    const parts = [];
+    if(typeof j === 'string') parts.push(j);
+    else if(j.error) parts.push(j.error);
+    else if(j.detail) parts.push(j.detail);
+    else Object.keys(j).forEach(function(k){
+      const v = j[k];
+      parts.push(Array.isArray(v) ? v.join(' ') : (typeof v === 'object' ? '' : String(v)));
+    });
+    return { action: true, msg: parts.filter(Boolean).join(' ') || defaut };
+  }
+
+  // Message orange « À faire » (saisie / règle à corriger) ou rouge (panne)
+  function htmlAFaire(msg){
+    return '<span class="msg-a-faire" style="color:#c05621;"><i class="fas fa-hand-point-right"></i> <strong>À faire :</strong> ' + esc(msg) + '</span>';
+  }
+  function afficherRefus(sel, xhr, defaut){
+    const r = lireRefus(xhr, defaut);
+    $(sel).html(r.action ? htmlAFaire(r.msg)
+      : '<i class="fas fa-exclamation-circle text-danger"></i> <span class="text-danger">' + esc(r.msg) + '</span>');
+    clearTimeout($(sel).data('timer'));
+    $(sel).data('timer', setTimeout(function(){ $(sel).html(''); }, 12000));
+  }
+
   $(function(){
     // Section Général - Charger tous les paramètres
     const $warehouseSel = $('#cfg_default_warehouse');
@@ -884,9 +929,30 @@
     const $depotCmdSel = $('#cfg_depot_commandes');
     let depotCmdValue = null;  // valeur enregistrée (la liste et la config arrivent dans n'importe quel ordre)
     function applyDepotCmd(){ if(depotCmdValue) $depotCmdSel.val(String(depotCmdValue)).trigger('change.select2'); }
+    // Entrepôt et devise par défaut enregistrés : la configuration et les listes arrivent dans
+    // n'importe quel ordre (avant : la liste remplie après la config vidait la sélection).
+    let cfgWarehouseValue = null, cfgCurrencyValue = null, cfgLoaded = false;
+    function applyWarehouse(){
+      if(!cfgLoaded) return;
+      $('#cfg_info').removeClass('d-none');
+      if(!cfgWarehouseValue){ $('#cfg_info_text').text('Aucun entrepôt par défaut défini.'); return; }
+      const whId = String(cfgWarehouseValue);
+      const $opt = $warehouseSel.find('option[value="'+whId+'"]');
+      if($opt.length){ $warehouseSel.val(whId).trigger('change.select2'); }
+      $('#cfg_info_text').text('Entrepôt actuel: ' + ($opt.length ? $opt.text() : ('#'+whId)));
+    }
+    function applyCurrency(){
+      if(!cfgLoaded) return;
+      if(!cfgCurrencyValue){ $('#current_currency_text').text('Aucune devise par défaut définie'); return; }
+      const cId = String(cfgCurrencyValue);
+      const $opt = $('#cfg_default_currency option[value="'+cId+'"]');
+      if($opt.length){ $('#cfg_default_currency').val(cId).trigger('change.select2'); }
+      $('#current_currency_text').text($opt.length ? $opt.text() : ('Devise #' + cId));
+    }
 
     loadWarehouses().done(function(list){
       fillSelect($warehouseSel, list);
+      applyWarehouse();
       $depotCmdSel.empty().append($('<option>').val('').text('Aucun (premier dépôt actif)'));
       (Array.isArray(list) ? list : []).filter(function(w){
         return w.is_active !== false && !String(w.code || '').toLowerCase().includes('van');
@@ -901,6 +967,7 @@
     // Charger les devises
     loadCurrencies().done(function(list){
       fillCurrencySelect($('#cfg_default_currency'), list);
+      applyCurrency();
     });
 
     // Charger la configuration actuelle
@@ -918,35 +985,16 @@
         };
         $('#current_language_text').text(langMap[langCode] || langCode);
 
-        // Devise - afficher la valeur actuelle
-        if(config.default_currency){
-          $('#cfg_default_currency').val(String(config.default_currency));
-
-          // Attendre que les devises soient chargées pour afficher le nom
-          setTimeout(function(){
-            const $selectedOption = $('#cfg_default_currency option:selected');
-            const currencyLabel = $selectedOption.text() || 'Devise #' + config.default_currency;
-            $('#current_currency_text').text(currencyLabel);
-          }, 500);
-        } else {
-          $('#current_currency_text').text('Aucune devise par défaut définie');
-        }
-
         depotCmdValue = config.depot_commandes_mobile || null;
         applyDepotCmd();
 
-        // Entrepôt - afficher dans la section Information
-        if(config.default_warehouse){
-          $warehouseSel.val(String(config.default_warehouse));
-          const whId = String(config.default_warehouse);
-          const $opt = $warehouseSel.find('option[value="'+whId+'"]');
-          const label = $opt.length ? $opt.text() : ('#'+whId);
-          $('#cfg_info').removeClass('d-none');
-          $('#cfg_info_text').text('Entrepôt actuel: '+label);
-        } else {
-          $('#cfg_info').removeClass('d-none');
-          $('#cfg_info_text').text('Aucun entrepôt par défaut défini.');
-        }
+        // Devise et entrepôt par défaut : appliqués maintenant, et de nouveau quand les listes
+        // arrivent si elles ne sont pas encore chargées
+        cfgCurrencyValue = config.default_currency || null;
+        cfgWarehouseValue = config.default_warehouse || null;
+        cfgLoaded = true;
+        applyCurrency();
+        applyWarehouse();
       }
     }).fail(function(){
       setStatus('#general_status', 'Erreur de chargement de la configuration', true);
@@ -1086,16 +1134,134 @@
       });
     });
 
-    // Initialiser les devises & taux (si admin)
-    try {
-      var evt = new CustomEvent('fragment:loaded', { detail: { name: 'vente' } });
-      document.dispatchEvent(evt);
-      setTimeout(function(){
-        var tab = document.getElementById('devises-tab');
-        if(tab){ tab.dispatchEvent(new Event('shown.bs.tab')); }
-      }, 100);
-    } catch(e) {
-      console.warn('init devises from paramètres failed', e);
+    // ==========================================
+    // DEVISES & TAUX (onglet autonome : avant, sa logique était dans vente.js, chargé
+    // seulement après un passage par Ventes, et ne listait rien)
+    // ==========================================
+    const API_CURRENCIES = '/API/currencies/';
+    const API_RATES = '/API/exchange-rates/';
+    let devisesListe = [], tauxListe = [];
+
+    function codeDevise(id){
+      const c = devisesListe.find(function(x){ return String(x.id) === String(id); });
+      return c ? c.code : ('#' + id);
+    }
+    function nombreFr(v, dec){
+      return Number(v).toLocaleString('fr-FR', { minimumFractionDigits: dec || 0, maximumFractionDigits: dec == null ? 6 : dec });
+    }
+    function renderDevises(){
+      const $tbody = $('#currencies_body'); if(!$tbody.length) return;
+      $tbody.empty();
+      if(!devisesListe.length){ $tbody.append('<tr><td colspan="5" class="text-center text-muted">Aucune devise</td></tr>'); return; }
+      devisesListe.forEach(function(c){
+        const parDefaut = cfgCurrencyValue ? String(c.id) === String(cfgCurrencyValue) : !!c.is_default;
+        $tbody.append('<tr data-id="' + esc(c.id) + '"><td><strong>' + esc(c.code) + '</strong></td><td>' + esc(c.name) + '</td><td>' + esc(c.symbol)
+          + '</td><td>' + (parDefaut ? '<span class="badge badge-success">Oui</span>' : 'Non') + '</td><td></td></tr>');
+      });
+    }
+    function remplirSelectsDevises(){
+      ['#rate_from_currency', '#rate_to_currency', '#convert_from', '#convert_to'].forEach(function(sel){
+        const $s = $(sel); if(!$s.length) return;
+        const avant = $s.val();
+        const premier = $s.find('option').first().clone();
+        $s.empty().append(premier);
+        devisesListe.forEach(function(c){
+          $s.append($('<option>').val(c.id).text(c.code + (c.symbol ? ' (' + c.symbol + ')' : '')));
+        });
+        if(avant) $s.val(avant);
+        $s.trigger('change.select2');
+      });
+    }
+    function renderTaux(){
+      const $tbody = $('#rates_body'); if(!$tbody.length) return;
+      $tbody.empty();
+      if(!tauxListe.length){ $tbody.append('<tr><td colspan="5" class="text-center text-muted">Aucun taux</td></tr>'); return; }
+      tauxListe.forEach(function(r){
+        $tbody.append('<tr data-id="' + esc(r.id) + '"><td>' + esc(r.from_currency_code || codeDevise(r.from_currency)) + '</td><td>'
+          + esc(r.to_currency_code || codeDevise(r.to_currency)) + '</td><td>' + esc(nombreFr(r.rate)) + '</td><td>' + esc(r.date || '')
+          + '</td><td>' + (r.is_active === false ? '<span class="badge badge-secondary">Inactif</span>' : '') + '</td></tr>');
+      });
+    }
+    function chargerDevises(){
+      return loadCurrencies().done(function(list){
+        devisesListe = list; renderDevises(); remplirSelectsDevises();
+        fillCurrencySelect($('#cfg_default_currency'), list); applyCurrency();
+      }).fail(function(xhr){ afficherRefus('#currencies_status', xhr, 'Chargement des devises impossible'); });
+    }
+    function chargerTaux(){
+      return $.getJSON(API_RATES + '?page_size=1000').done(function(data){
+        tauxListe = asList(data); renderTaux();
+      }).fail(function(xhr){ afficherRefus('#rates_status', xhr, 'Chargement des taux impossible'); });
+    }
+    function envoyerJSON(url, method, body){
+      const csrftoken = getCookie('csrftoken');
+      return $.ajax({ url: url, method: method, contentType: 'application/json',
+        headers: csrftoken ? { 'X-CSRFToken': csrftoken } : {}, data: JSON.stringify(body) });
+    }
+
+    if($('#section-currencies').length){
+      chargerDevises();
+      chargerTaux();
+
+      // Gestionnaires directs (le fragment est recréé à chaque ouverture) ; stopPropagation : si
+      // vente.js est chargé, ses gestionnaires délégués sur #add_currency… ne s'exécutent pas en plus.
+      $('#add_currency').off('click.param').on('click.param', function(e){
+        e.preventDefault(); e.stopPropagation();
+        const code = ($('#currency_code').val() || '').trim().toUpperCase();
+        const name = ($('#currency_name').val() || '').trim();
+        const symbol = ($('#currency_symbol').val() || '').trim();
+        if(!/^[A-Z]{3}$/.test(code)){ alert('Code devise invalide : saisissez 3 lettres (ex. EUR)'); return; }
+        if(!name){ alert('Nom requis : saisissez le nom de la devise (ex. Euro)'); return; }
+        if(!symbol){ alert('Symbole requis : saisissez le symbole de la devise (ex. €)'); return; }
+        envoyerJSON(API_CURRENCIES, 'POST', { code: code, name: name, symbol: symbol }).done(function(){
+          $('#currency_code, #currency_name, #currency_symbol').val('');
+          $('#currencies_status').html('<i class="fas fa-check-circle text-success"></i> <span class="text-success">Devise ' + esc(code) + ' ajoutée</span>');
+          chargerDevises();
+        }).fail(function(xhr){ afficherRefus('#currencies_status', xhr, "La devise n'a pas été ajoutée. Vérifiez le code (3 lettres, pas déjà utilisé)."); });
+      });
+
+      $('#add_rate').off('click.param').on('click.param', function(e){
+        e.preventDefault(); e.stopPropagation();
+        const from_currency = parseInt($('#rate_from_currency').val() || '0', 10) || null;
+        const to_currency = parseInt($('#rate_to_currency').val() || '0', 10) || null;
+        const rate = parseFloat(String($('#rate_value').val() || '').replace(',', '.'));
+        if(!from_currency || !to_currency){ alert('Choisissez les deux devises du taux (De… et Vers…)'); return; }
+        if(from_currency === to_currency){ alert('Choisissez deux devises différentes'); return; }
+        if(!rate || isNaN(rate) || rate <= 0){ alert('Taux invalide : saisissez un nombre supérieur à 0 (ex. 150 ou 0,0067)'); return; }
+        envoyerJSON(API_RATES, 'POST', { from_currency: from_currency, to_currency: to_currency, rate: rate }).done(function(){
+          $('#rate_value').val('');
+          $('#rates_status').html('<i class="fas fa-check-circle text-success"></i> <span class="text-success">Taux enregistré : 1 '
+            + esc(codeDevise(from_currency)) + ' = ' + esc(nombreFr(rate)) + ' ' + esc(codeDevise(to_currency)) + '</span>');
+          chargerTaux();
+        }).fail(function(xhr){ afficherRefus('#rates_status', xhr, "Le taux n'a pas été enregistré. Vérifiez les devises et le taux."); });
+      });
+
+      // Convertisseur : dernier taux actif, direct ou inverse
+      $('#convert_btn').off('click.param').on('click.param', function(e){
+        e.preventDefault(); e.stopPropagation();
+        const $out = $('#convert_result');
+        const amount = parseFloat(String($('#convert_amount').val() || '').replace(',', '.'));
+        const fromId = String($('#convert_from').val() || '');
+        const toId = String($('#convert_to').val() || '');
+        if(!amount || isNaN(amount) || amount <= 0 || !fromId || !toId){
+          $out.html(htmlAFaire('Saisissez un montant supérieur à 0 et choisissez les deux devises.')).show(); return;
+        }
+        const de = codeDevise(fromId), vers = codeDevise(toId);
+        if(fromId === toId){
+          $out.html('<strong>' + esc(nombreFr(amount, 2)) + ' ' + esc(de) + ' = ' + esc(nombreFr(amount, 2)) + ' ' + esc(vers) + '</strong> (même devise)').show(); return;
+        }
+        const actifs = tauxListe.filter(function(r){ return r.is_active !== false && Number(r.rate) > 0; });
+        const direct = actifs.find(function(r){ return String(r.from_currency) === fromId && String(r.to_currency) === toId; });
+        const inverse = direct ? null : actifs.find(function(r){ return String(r.from_currency) === toId && String(r.to_currency) === fromId; });
+        if(!direct && !inverse){
+          $out.html(htmlAFaire('Aucun taux de change entre ' + de + ' et ' + vers + '. Pour corriger : ajoutez ce taux dans « Taux de Change » ci-dessus.')).show(); return;
+        }
+        const t = direct || inverse;
+        const resultat = direct ? amount * Number(t.rate) : amount / Number(t.rate);
+        const base = direct ? ('1 ' + de + ' = ' + nombreFr(t.rate) + ' ' + vers) : ('1 ' + vers + ' = ' + nombreFr(t.rate) + ' ' + de + ', taux inverse');
+        $out.html('<strong>' + esc(nombreFr(amount, 2)) + ' ' + esc(de) + ' = ' + esc(nombreFr(resultat, 2)) + ' ' + esc(vers) + '</strong>'
+          + '<br><small class="text-muted">Taux du ' + esc(t.date || '') + ' : ' + esc(base) + '</small>').show();
+      });
     }
 
     // ==========================================
@@ -1169,7 +1335,8 @@
         ? '<i class="fas fa-exclamation-circle text-danger"></i> <span class="text-danger">' + msg + '</span>'
         : '<i class="fas fa-check-circle text-success"></i> <span class="text-success">' + msg + '</span>'
       );
-      setTimeout(function() { $('#typesprix_status').html(''); }, 3000);
+      clearTimeout($('#typesprix_status').data('timer'));
+      $('#typesprix_status').data('timer', setTimeout(function() { $('#typesprix_status').html(''); }, 3000));
     }
 
     // Sauvegarder (ajouter ou modifier) un type prix
@@ -1190,26 +1357,22 @@
       const url = isEdit ? API_TYPESPRIX + editId + '/' : API_TYPESPRIX;
       const method = isEdit ? 'PUT' : 'POST';
 
+      // En modification, « par défaut » et « actif » ne sont pas envoyés : ils restent tels quels
+      // (avant : is_default:false et is_active:true écrasaient l'état du type modifié)
+      const corps = { code: code, libelle: libelle, description: description, ordre: ordre };
+      if (!isEdit) { corps.is_active = true; corps.is_default = false; }
       $.ajax({
         url: url,
         method: method,
         contentType: 'application/json',
         headers: csrftoken ? { 'X-CSRFToken': csrftoken } : {},
-        data: JSON.stringify({
-          code: code,
-          libelle: libelle,
-          description: description,
-          ordre: ordre,
-          is_active: true,
-          is_default: false
-        })
+        data: JSON.stringify(corps)
       }).done(function() {
         setTypePrixStatus(isEdit ? 'Type de prix modifié avec succès' : 'Type de prix ajouté avec succès', false);
         resetTypePrixForm();
         loadTypesPrix();
       }).fail(function(xhr) {
-        const msg = (xhr.responseJSON && (xhr.responseJSON.detail || xhr.responseJSON.code || JSON.stringify(xhr.responseJSON))) || 'Erreur lors de l\'enregistrement';
-        setTypePrixStatus(msg, true);
+        afficherRefus('#typesprix_status', xhr, "Le type de prix n'a pas été enregistré. Vérifiez le code et le libellé.");
       });
     });
 
@@ -1224,7 +1387,9 @@
     }
 
     // Éditer un type prix
-    $(document).on('click', '.btn-edit-typeprix', function() {
+    // Gestionnaires délégués : retirés puis remis (espace .parametres) — le fragment est rechargé
+    // à chaque ouverture de Paramètres ; avant, ils s'accumulaient (4 confirmations, 4 DELETE).
+    $(document).off('click.parametres', '.btn-edit-typeprix').on('click.parametres', '.btn-edit-typeprix', function() {
       const id = $(this).data('id');
       const code = $(this).data('code');
       const libelle = $(this).data('libelle');
@@ -1252,7 +1417,7 @@
     });
 
     // Toggle actif/inactif
-    $(document).on('click', '.btn-toggle-typeprix', function() {
+    $(document).off('click.parametres', '.btn-toggle-typeprix').on('click.parametres', '.btn-toggle-typeprix', function() {
       const id = $(this).data('id');
       const isActive = $(this).data('active');
       const csrftoken = getCookie('csrftoken');
@@ -1266,13 +1431,13 @@
       }).done(function() {
         setTypePrixStatus(isActive ? 'Type de prix désactivé' : 'Type de prix activé', false);
         loadTypesPrix();
-      }).fail(function() {
-        setTypePrixStatus('Erreur lors de la modification', true);
+      }).fail(function(xhr) {
+        afficherRefus('#typesprix_status', xhr, "Le type de prix n'a pas été modifié.");
       });
     });
 
     // Définir par défaut
-    $(document).on('click', '.btn-set-default-typeprix', function() {
+    $(document).off('click.parametres', '.btn-set-default-typeprix').on('click.parametres', '.btn-set-default-typeprix', function() {
       const id = $(this).data('id');
       const csrftoken = getCookie('csrftoken');
 
@@ -1285,13 +1450,13 @@
       }).done(function() {
         setTypePrixStatus('Type de prix défini par défaut', false);
         loadTypesPrix();
-      }).fail(function() {
-        setTypePrixStatus('Erreur lors de la modification', true);
+      }).fail(function(xhr) {
+        afficherRefus('#typesprix_status', xhr, "Le type de prix n'a pas été défini par défaut.");
       });
     });
 
     // Supprimer un type prix
-    $(document).on('click', '.btn-delete-typeprix', function() {
+    $(document).off('click.parametres', '.btn-delete-typeprix').on('click.parametres', '.btn-delete-typeprix', function() {
       const id = $(this).data('id');
       if (!confirm('Êtes-vous sûr de vouloir supprimer ce type de prix ?')) return;
 
@@ -1303,8 +1468,8 @@
       }).done(function() {
         setTypePrixStatus('Type de prix supprimé', false);
         loadTypesPrix();
-      }).fail(function() {
-        setTypePrixStatus('Erreur lors de la suppression', true);
+      }).fail(function(xhr) {
+        afficherRefus('#typesprix_status', xhr, "Le type de prix n'a pas été supprimé.");
       });
     });
 
@@ -1323,9 +1488,11 @@
     // ==========================================
     const API_SECTEURS = '/API/secteurs/';
 
+    let secteursListe = [];
     function loadSecteurs() {
       $.getJSON(API_SECTEURS).done(function(data) {
         const list = Array.isArray(data) ? data : (data && data.results ? data.results : []);
+        secteursListe = list;
         renderSecteurs(list);
         updateSecteursStats(list);
       }).fail(function() {
@@ -1358,6 +1525,9 @@
             <td><span class="badge badge-info">${s.clients_count || 0}</span></td>
             <td>${statusBadge}</td>
             <td>
+              <button class="btn btn-sm btn-outline-primary btn-edit-secteur" data-id="${s.id}" title="Modifier">
+                <i class="fas fa-edit"></i>
+              </button>
               <button class="btn btn-sm btn-outline-secondary btn-toggle-secteur" data-id="${s.id}" data-active="${s.is_active}" title="${s.is_active ? 'Désactiver' : 'Activer'}">
                 <i class="fas fa-${s.is_active ? 'eye-slash' : 'eye'}"></i>
               </button>
@@ -1382,10 +1552,38 @@
         ? `<i class="fas fa-exclamation-circle text-danger"></i> <span class="text-danger">${msg}</span>`
         : `<i class="fas fa-check-circle text-success"></i> <span class="text-success">${msg}</span>`
       );
-      setTimeout(function() { $('#secteurs_status').html(''); }, 3000);
+      clearTimeout($('#secteurs_status').data('timer'));
+      $('#secteurs_status').data('timer', setTimeout(function() { $('#secteurs_status').html(''); }, 3000));
     }
 
-    // Ajouter un secteur
+    function resetSecteurForm() {
+      $('#secteur_edit_id').val('');
+      $('#secteur_code, #secteur_nom, #secteur_description').val('');
+      $('#secteur_couleur').val('#3498db');
+      $('#add_secteur_text').text('Ajouter');
+      $('#add_secteur i').attr('class', 'fa fa-plus');
+      $('#cancel_edit_secteur').hide();
+    }
+
+    // Modifier un secteur (nom, code, couleur, description)
+    $(document).off('click.parametres', '.btn-edit-secteur').on('click.parametres', '.btn-edit-secteur', function() {
+      const id = $(this).data('id');
+      const s = secteursListe.find(function(x) { return String(x.id) === String(id); });
+      if (!s) return;
+      $('#secteur_edit_id').val(s.id);
+      $('#secteur_code').val(s.code || '');
+      $('#secteur_nom').val(s.nom || '');
+      $('#secteur_description').val(s.description || '');
+      $('#secteur_couleur').val(s.couleur || '#3498db');
+      $('#add_secteur_text').text('Enregistrer');
+      $('#add_secteur i').attr('class', 'fa fa-save');
+      $('#cancel_edit_secteur').show();
+      $('#secteur_nom').trigger('focus');
+    });
+
+    $('#cancel_edit_secteur').on('click', function() { resetSecteurForm(); });
+
+    // Ajouter (ou enregistrer la modification d') un secteur
     $('#add_secteur').on('click', function() {
       const code = ($('#secteur_code').val() || '').trim().toUpperCase();
       const nom = ($('#secteur_nom').val() || '').trim();
@@ -1398,31 +1596,26 @@
       }
 
       const csrftoken = getCookie('csrftoken');
+      const editId = $('#secteur_edit_id').val();
+      const corps = { code: code, nom: nom, description: description, couleur: couleur };
+      if (!editId) corps.is_active = true;
       $.ajax({
-        url: API_SECTEURS,
-        method: 'POST',
+        url: editId ? API_SECTEURS + editId + '/' : API_SECTEURS,
+        method: editId ? 'PATCH' : 'POST',
         contentType: 'application/json',
         headers: csrftoken ? { 'X-CSRFToken': csrftoken } : {},
-        data: JSON.stringify({
-          code: code,
-          nom: nom,
-          description: description,
-          couleur: couleur,
-          is_active: true
-        })
+        data: JSON.stringify(corps)
       }).done(function() {
-        setSecteurStatus('Secteur ajouté avec succès', false);
-        $('#secteur_code, #secteur_nom, #secteur_description').val('');
-        $('#secteur_couleur').val('#3498db');
+        setSecteurStatus(editId ? 'Secteur modifié avec succès' : 'Secteur ajouté avec succès', false);
+        resetSecteurForm();
         loadSecteurs();
       }).fail(function(xhr) {
-        const msg = (xhr.responseJSON && (xhr.responseJSON.detail || xhr.responseJSON.code || JSON.stringify(xhr.responseJSON))) || 'Erreur lors de la création';
-        setSecteurStatus(msg, true);
+        afficherRefus('#secteurs_status', xhr, "Le secteur n'a pas été enregistré. Vérifiez le code et le nom.");
       });
     });
 
     // Toggle actif/inactif
-    $(document).on('click', '.btn-toggle-secteur', function() {
+    $(document).off('click.parametres', '.btn-toggle-secteur').on('click.parametres', '.btn-toggle-secteur', function() {
       const id = $(this).data('id');
       const isActive = $(this).data('active');
       const csrftoken = getCookie('csrftoken');
@@ -1436,13 +1629,13 @@
       }).done(function() {
         setSecteurStatus(isActive ? 'Secteur désactivé' : 'Secteur activé', false);
         loadSecteurs();
-      }).fail(function() {
-        setSecteurStatus('Erreur lors de la modification', true);
+      }).fail(function(xhr) {
+        afficherRefus('#secteurs_status', xhr, "Le secteur n'a pas été modifié.");
       });
     });
 
     // Supprimer un secteur
-    $(document).on('click', '.btn-delete-secteur', function() {
+    $(document).off('click.parametres', '.btn-delete-secteur').on('click.parametres', '.btn-delete-secteur', function() {
       const id = $(this).data('id');
       if (!confirm('Êtes-vous sûr de vouloir supprimer ce secteur ?')) return;
 
@@ -1454,8 +1647,8 @@
       }).done(function() {
         setSecteurStatus('Secteur supprimé', false);
         loadSecteurs();
-      }).fail(function() {
-        setSecteurStatus('Erreur lors de la suppression', true);
+      }).fail(function(xhr) {
+        afficherRefus('#secteurs_status', xhr, "Le secteur n'a pas été supprimé.");
       });
     });
 

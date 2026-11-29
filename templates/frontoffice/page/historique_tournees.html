@@ -534,12 +534,8 @@
     let historique = [];
 
     // Initialisation
-    document.addEventListener('DOMContentLoaded', init);
-    document.addEventListener('fragment:loaded', function(e) {
-        if (e.detail.name === 'historique_tournees') {
-            init();
-        }
-    });
+    // Un seul lancement par ouverture (voir la fin du script) : avant, plusieurs déclencheurs
+    // + un écouteur de plus à chaque ouverture -> historique chargé plusieurs fois.
 
     function init() {
         // Définir les dates par défaut (dernier mois)
@@ -1153,7 +1149,9 @@
     }
 
     // Initialiser si la page est déjà chargée
-    if (document.readyState === 'complete' || document.readyState === 'interactive') {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init, { once: true });
+    } else {
         setTimeout(init, 100);
     }
 

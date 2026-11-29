@@ -1008,9 +1008,32 @@
     }
   }
 
+  // Liste des ventes : 90 derniers jours par défaut ; « Voir tout l'historique » charge tout.
+  let VENTES_TOUT_HISTORIQUE = false;
+  function debutListeVentes(){
+    const d = new Date(); d.setDate(d.getDate() - 90);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function majInfoPeriodeVentes(){
+    const $info = $('#ventes_periode_info');
+    if(!$info.length) return;
+    if(VENTES_TOUT_HISTORIQUE){
+      $info.html('Tout l\'historique affiché. <a href="#" id="ventes_voir_recent">Revenir aux 90 derniers jours</a>');
+    } else {
+      $info.html('Ventes des 90 derniers jours. <a href="#" id="ventes_voir_tout">Voir tout l\'historique</a>');
+    }
+  }
+  $(document).off('click.ventesPeriode').on('click.ventesPeriode', '#ventes_voir_tout, #ventes_voir_recent', function(e){
+    e.preventDefault();
+    VENTES_TOUT_HISTORIQUE = (this.id === 'ventes_voir_tout');
+    loadSalesList();
+  });
+
   function loadSalesList(){
+    majInfoPeriodeVentes();
     // Utiliser l'endpoint all_sales qui combine ventes web + mobiles
-    $.ajax({ url:'/API/ventes/all_sales/', method:'GET', dataType:'json' })
+    const urlVentes = '/API/ventes/all_sales/' + (VENTES_TOUT_HISTORIQUE ? '' : '?depuis=' + debutListeVentes());
+    $.ajax({ url: urlVentes, method:'GET', dataType:'json' })
       .done(function(data){
         dbg('loadSalesList data received:', data);
         SALES_LIST = asList(data);

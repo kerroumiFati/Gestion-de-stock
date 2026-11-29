@@ -345,7 +345,10 @@ document.addEventListener('fragment:loaded', function(e) {
 function loadTournees() {
     // Ajouter timestamp pour éviter le cache navigateur
     const timestamp = new Date().getTime();
-    fetch(`/API/tournees/?_t=${timestamp}`, {
+    // Planifiées / en cours + 30 derniers jours (les plus anciennes : « Historique des tournées »)
+    const d30 = new Date(); d30.setDate(d30.getDate() - 30);
+    const depuis = d30.getFullYear() + '-' + String(d30.getMonth() + 1).padStart(2, '0') + '-' + String(d30.getDate()).padStart(2, '0');
+    fetch(`/API/tournees/?depuis=${depuis}&_t=${timestamp}`, {
         credentials: 'same-origin',
         headers: {
             'Accept': 'application/json',

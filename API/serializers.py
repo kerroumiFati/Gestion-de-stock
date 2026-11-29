@@ -191,6 +191,20 @@ class ExchangeRateSerializer(serializers.ModelSerializer):
         fields = ['id', 'from_currency', 'to_currency', 'from_currency_code', 'to_currency_code',
                  'from_currency_symbol', 'to_currency_symbol', 'rate', 'date', 'is_active']
 
+    def validate_rate(self, value):
+        if value is None or value <= 0:
+            raise serializers.ValidationError(
+                "Taux invalide. Pour corriger : saisissez un nombre supérieur à 0 (ex. 150).")
+        return value
+
+    def validate(self, attrs):
+        de = attrs.get('from_currency', getattr(self.instance, 'from_currency', None))
+        vers = attrs.get('to_currency', getattr(self.instance, 'to_currency', None))
+        if de is not None and de == vers:
+            raise serializers.ValidationError(
+                "Les deux devises sont identiques. Pour corriger : choisissez deux devises différentes.")
+        return attrs
+
 # Serializers pour les Codes de Prix et Types de Prix
 def _code_unique_dans_entreprise(serializer, modele, value):
     """Un code (DETAIL, STANDARD…) ne peut exister qu'une fois parmi les codes visibles par
@@ -236,6 +250,25 @@ class TypePrixSerializer(serializers.ModelSerializer):
 
     def validate_code(self, value):
         return _code_unique_dans_entreprise(self, TypePrix, value)
+
+    def _entreprise_a_son_defaut(self):
+        """Vrai si l'entreprise de l'utilisateur a son propre type par défaut (calculé une fois
+        par requête : le contexte est partagé par toute la liste)."""
+        cle = '_typeprix_defaut_propre'
+        if cle not in self.context:
+            from .tenant import entreprise_de
+            company = entreprise_de(self.context.get('request'))
+            self.context[cle] = bool(company is not None and TypePrix.objects.filter(
+                company=company, is_default=True).exists())
+        return self.context[cle]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        # Un seul type « par défaut » par entreprise : le sien passe avant l'ancien type partagé
+        # (comme TypePrix.get_default). Avant : DETAIL partagé restait aussi « par défaut ».
+        if data.get('is_default') and obj.company_id is None and self._entreprise_a_son_defaut():
+            data['is_default'] = False
+        return data
 
 class PrixProduitSerializer(serializers.ModelSerializer):
     code_prix_libelle = serializers.CharField(source='code_prix.libelle', read_only=True, allow_null=True)
@@ -1668,3 +1701,21 @@ class SecteurSerializer(serializers.ModelSerializer):
 
     def get_clients_count(self, obj):
         return obj.get_clients_count()
+
+    def validate_code(self, value):
+        """Code unique dans l'entreprise : refus clair (400) au lieu d'une erreur 500
+        (IntegrityError sur unique_together company + code)."""
+        value = (value or '').strip().upper()
+        request = self.context.get('request')
+        company = getattr(request, 'company', None)
+        if self.instance is not None:
+            company = self.instance.company
+        qs = Secteur.objects.filter(company=company, code__iexact=value)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        existant = qs.first()
+        if existant is not None:
+            raise serializers.ValidationError(
+                f"Ce code de secteur existe déjà (secteur « {existant.nom} »). Pour corriger : "
+                "choisissez un autre code, ou modifiez le secteur existant.")
+        return value

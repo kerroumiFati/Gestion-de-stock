@@ -174,7 +174,10 @@
                 <div class="card-header bg-light">
                     <div class="d-flex justify-content-between align-items-center">
                         <h6 class="mb-0"><i class="fa fa-list"></i> {% trans "Liste des Commandes" %}</h6>
-                        <span class="badge badge-info" id="commandesCount">0 commande(s)</span>
+                        <span>
+                            <small class="text-muted mr-2" id="commandesFenetre"></small>
+                            <span class="badge badge-info" id="commandesCount">0 commande(s)</span>
+                        </span>
                     </div>
                 </div>
                 <div class="card-body p-0">
@@ -501,6 +504,17 @@
 
     let allCommandes = [];
     let currentCommande = null;
+    // Période chargée depuis le serveur : commandes en cours + celles depuis ce jour (AAAA-MM-JJ)
+    let fenetreChargee = null;
+    let chargementEnCours = false;
+    const JOURS_PAR_DEFAUT = 30;
+
+    function jourIso(d) {
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    function debutParDefaut() {
+        const d = new Date(); d.setDate(d.getDate() - JOURS_PAR_DEFAUT); return jourIso(d);
+    }
 
     // Charger les commandes au chargement de la page
     document.addEventListener('fragment:loaded', function(e) {
@@ -515,7 +529,7 @@
         document.addEventListener('DOMContentLoaded', function() {
             // Attendre un court délai pour permettre à fragment:loaded de se déclencher d'abord
             setTimeout(function() {
-                if (allCommandes.length === 0) {
+                if (allCommandes.length === 0 && !chargementEnCours) {
                     loadCommandes();
                     loadLivreurs();
                 }
@@ -524,7 +538,7 @@
     } else {
         // DOM déjà chargé, charger immédiatement
         setTimeout(function() {
-            if (allCommandes.length === 0) {
+            if (allCommandes.length === 0 && !chargementEnCours) {
                 loadCommandes();
                 loadLivreurs();
             }
@@ -543,8 +557,14 @@
     window.handleImageError = handleImageError;
 
     function loadCommandes() {
-        console.log('[COMMANDES] Chargement des commandes depuis /API/distribution/commandes/');
-        fetch('/API/distribution/commandes/', {
+        // Par défaut : commandes en cours + 30 derniers jours. Date « Du » plus ancienne choisie :
+        // on charge depuis cette date.
+        const champDu = document.getElementById('filterDateDebut');
+        const du = champDu && champDu.value ? champDu.value : '';
+        const depuis = (du && du < debutParDefaut()) ? du : debutParDefaut();
+        chargementEnCours = true;
+        console.log('[COMMANDES] Chargement des commandes depuis le', depuis);
+        fetch('/API/distribution/commandes/?depuis=' + encodeURIComponent(depuis), {
             method: 'GET',
             credentials: 'same-origin',
             headers: {
@@ -573,10 +593,18 @@
                 }
 
                 allCommandes = data;
+                fenetreChargee = depuis;
+                chargementEnCours = false;
+                const info = document.getElementById('commandesFenetre');
+                if (info) {
+                    const [a, m, j] = depuis.split('-');
+                    info.textContent = `En cours + depuis le ${j}/${m}/${a} — pour voir plus ancien, choisissez une date « Du »`;
+                }
                 updateStatistics();
-                renderCommandes(data);
+                renderCommandes(commandesFiltrees());
             })
             .catch(err => {
+                chargementEnCours = false;
                 console.error('[COMMANDES] Erreur chargement commandes:', err);
                 showTechnique("les commandes n'ont pas pu être chargées.\n" + detailErreurReseau(err));
             });
@@ -915,6 +943,12 @@
     }
 
     function applyFilters() {
+        // Date « Du » antérieure à la période chargée : on recharge depuis le serveur
+        const du = document.getElementById('filterDateDebut').value;
+        if (du && fenetreChargee && du < fenetreChargee) {
+            loadCommandes();
+            return;
+        }
         renderCommandes(commandesFiltrees());
     }
 

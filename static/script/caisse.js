@@ -5,7 +5,13 @@
         return;
     }
 
-    jQuery(document).ready(function($){
+    // Initialisation à CHAQUE ouverture de la Caisse : redirect.js n'exécute un script externe
+    // qu'une fois ; avant, la Caisse rouverte après une autre page restait vide (entrepôts,
+    // produits). Les gestionnaires sur document sont namespacés (.caisse) et remplacés à chaque fois.
+    function initCaisse($){
+        const $racine = $('#caisse_warehouse');
+        if (!$racine.length || $racine.data('caisseInit')) return;   // pas sur la Caisse / déjà fait
+        $racine.data('caisseInit', true);
         // Variables globales
         let produitsData = [];
         let clientsData = [];
@@ -134,6 +140,7 @@
                     $sel.append(`<option value="${w.id}">${w.name} (${w.code})</option>`);
                 }
             });
+            appliquerEntrepotDefaut();
 
             // Activer Select2 sur le select d'entrepôts
             $sel.select2({
@@ -155,10 +162,9 @@
         // Charger la configuration système
         $.get('/API/system-config/', function(cfg) {
             systemConfig = cfg;
-            // Pré-sélectionner l'entrepôt par défaut
-            if (cfg.default_warehouse) {
-                $('#caisse_warehouse').val(cfg.default_warehouse);
-            }
+            // Pré-sélectionner l'entrepôt par défaut (avant : .val() sur une liste encore vide
+            // quand la configuration arrivait avant les entrepôts)
+            appliquerEntrepotDefaut();
             // Charger la devise par défaut
             if (cfg.default_currency) {
                 $.get(`/API/currencies/${cfg.default_currency}/`, function(currency) {
@@ -170,6 +176,16 @@
 
         // Charger les dernières ventes
         loadRecentSales();
+    }
+
+    // Entrepôt par défaut des paramètres : appelé quand la liste OU la configuration arrive
+    function appliquerEntrepotDefaut() {
+        const $sel = $('#caisse_warehouse');
+        const dw = systemConfig && systemConfig.default_warehouse;
+        if (!dw || $sel.val()) return;
+        if ($sel.find('option[value="' + dw + '"]').length) {
+            $sel.val(String(dw)).trigger('change');
+        }
     }
 
     // Charger les dernières ventes
@@ -546,7 +562,7 @@
     });
 
     // Modifier la quantité d'un article
-    $(document).on('change', '.qte-input', function() {
+    $(document).off('change.caisse', '.qte-input').on('change.caisse', '.qte-input', function() {
         const index = $(this).data('index');
         const newQte = parseInt($(this).val()) || 1;
 
@@ -589,7 +605,7 @@
     });
 
     // Supprimer un article du panier
-    $(document).on('click', '.remove-item', function() {
+    $(document).off('click.caisse', '.remove-item').on('click.caisse', '.remove-item', function() {
         const index = $(this).data('index');
         panier.splice(index, 1);
         afficherPanier();
@@ -686,7 +702,11 @@
     });
 
     // Support du clavier physique sur le pavé numérique
-    $(document).on('keydown', function(e) {
+    $(document).off('keydown.caisse').on('keydown.caisse', function(e) {
+        // Seulement quand la Caisse est affichée (avant : actif sur toutes les pages ensuite)
+        if (!document.getElementById('numpad_display')) {
+            return;
+        }
         // Si un input normal est focus, ne pas intercepter
         if ($('input:not(#numpad_display), textarea, select').is(':focus')) {
             return;
@@ -731,5 +751,10 @@
 
         // Initialisation
         loadInitialData();
-    });
+    }
+
+    // 1er affichage : le script est chargé après l'évènement fragment:loaded -> document prêt
+    jQuery(function($){ initCaisse($); });
+    // Affichages suivants (script déjà chargé) : à chaque fragment chargé
+    document.addEventListener('fragment:loaded', function(){ initCaisse(jQuery); });
 })();

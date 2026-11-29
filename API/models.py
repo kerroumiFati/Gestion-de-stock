@@ -152,6 +152,14 @@ class ExchangeRate(models.Model):
     
     def __str__(self):
         return f"1 {self.from_currency.code} = {self.rate} {self.to_currency.code} ({self.date})"
+
+    def save(self, *args, **kwargs):
+        # default=timezone.now donne un datetime : on garde une vraie date (sinon la réponse de
+        # l'API échouait : « Expected a `date`, but got a `datetime` »)
+        import datetime as _dt
+        if isinstance(self.date, _dt.datetime):
+            self.date = timezone.localtime(self.date).date() if timezone.is_aware(self.date) else self.date.date()
+        super().save(*args, **kwargs)
     
     @classmethod
     def get_rate(cls, from_currency, to_currency, date=None):

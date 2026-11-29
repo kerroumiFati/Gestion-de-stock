@@ -504,7 +504,8 @@ class ClientViewSet(TenantFilterMixin, viewsets.ModelViewSet):
         Override pour permettre l'accès aux clients pour les utilisateurs mobiles
         qui n'ont pas de company (livreurs)
         """
-        queryset = Client.objects.all().order_by('nom')
+        # select_related : type de prix et secteur lus avec le client (avant : 1 requête par client)
+        queryset = Client.objects.select_related('type_prix', 'secteur').order_by('nom')
 
         # Si l'utilisateur n'est pas authentifié, rien
         if not self.request.user.is_authenticated:
@@ -3177,6 +3178,12 @@ class StatisticsChartsViewSet(APIView):
             import calendar
             
             now = timezone.now()
+            # Données de l'entreprise de l'utilisateur (+ anciennes données sans entreprise)
+            from .tenant import filtrer
+            ventes_ent = filtrer(Vente.objects.all(), request)
+            lignes_ent = filtrer(LigneVente.objects.all(), request, 'vente__company')
+            produits_ent = filtrer(Produit.objects.all(), request)
+            mouvements_ent = filtrer(StockMove.objects.all(), request, 'produit__company')
             
             # Ventes par mois (12 derniers mois)
             ventes_par_mois = []
@@ -3189,7 +3196,7 @@ class StatisticsChartsViewSet(APIView):
                 else:
                     fin_mois = (debut_mois + timedelta(days=32)).replace(day=1) - timedelta(seconds=1)
                 
-                ventes_mois = Vente.objects.filter(
+                ventes_mois = ventes_ent.filter(
                     statut='completed',
                     date_vente__gte=debut_mois,
                     date_vente__lte=fin_mois
@@ -3207,7 +3214,7 @@ class StatisticsChartsViewSet(APIView):
             
             # Top 5 produits les plus vendus
             from django.db.models import Sum
-            top_produits = LigneVente.objects.filter(
+            top_produits = lignes_ent.filter(
                 vente__statut='completed'
             ).values(
                 'produit__designation',
@@ -3217,7 +3224,7 @@ class StatisticsChartsViewSet(APIView):
             ).order_by('-total_vendu')[:5]
             
             # Répartition des ventes par catégorie
-            ventes_par_categorie_qs = LigneVente.objects.filter(
+            ventes_par_categorie_qs = lignes_ent.filter(
                 vente__statut='completed'
             ).values(
                 'produit__categorie__nom'
@@ -3236,18 +3243,20 @@ class StatisticsChartsViewSet(APIView):
             # Évolution du stock (mouvements des 30 derniers jours)
             trente_jours = now - timedelta(days=30)
             mouvements_stock = []
+            # Une seule requête groupée par jour (avant : 60 requêtes)
+            from django.db.models.functions import TruncDate
+            par_jour = {}
+            for row in (mouvements_ent.filter(date__gte=now - timedelta(days=30))
+                        .annotate(jour=TruncDate('date')).values('jour')
+                        .annotate(entrees=Sum('delta', filter=Q(delta__gt=0)),
+                                  sorties=Sum('delta', filter=Q(delta__lt=0)))):
+                par_jour[row['jour']] = row
             for i in range(30):
                 date = (now - timedelta(days=29-i)).date()
-                entrees = StockMove.objects.filter(
-                    date__date=date,
-                    delta__gt=0
-                ).aggregate(total=Sum('delta'))['total'] or 0
-                
-                sorties = abs(StockMove.objects.filter(
-                    date__date=date,
-                    delta__lt=0
-                ).aggregate(total=Sum('delta'))['total'] or 0)
-                
+                row = par_jour.get(date) or {}
+                entrees = row.get('entrees') or 0
+                sorties = abs(row.get('sorties') or 0)
+
                 mouvements_stock.append({
                     'date': date.strftime('%d/%m'),
                     'entrees': entrees,
@@ -3256,28 +3265,28 @@ class StatisticsChartsViewSet(APIView):
             
             # Statut des stocks
             stock_status = {
-                'normal': Produit.objects.filter(
+                'normal': produits_ent.filter(
                     quantite__gt=F('seuil_alerte'),
                     is_active=True
                 ).count(),
-                'alerte': Produit.objects.filter(
+                'alerte': produits_ent.filter(
                     quantite__lte=F('seuil_alerte'),
                     quantite__gt=F('seuil_critique'),
                     is_active=True
                 ).count(),
-                'critique': Produit.objects.filter(
+                'critique': produits_ent.filter(
                     quantite__lte=F('seuil_critique'),
                     quantite__gt=0,
                     is_active=True
                 ).count(),
-                'rupture': Produit.objects.filter(
+                'rupture': produits_ent.filter(
                     quantite__lte=0,
                     is_active=True
                 ).count()
             }
             
             # Ventes par type de paiement
-            ventes_paiement_qs = Vente.objects.filter(
+            ventes_paiement_qs = ventes_ent.filter(
                 statut='completed'
             ).values('type_paiement').annotate(
                 count=Count('id'),
@@ -3294,9 +3303,9 @@ class StatisticsChartsViewSet(APIView):
             # Clients avec reste à payer
             clients_reste = []
             # Récupérer toutes les ventes non entièrement payées
-            ventes_impayees = Vente.objects.filter(
+            ventes_impayees = ventes_ent.filter(
                 statut='completed'
-            ).select_related('client')
+            ).select_related('client').prefetch_related('paiements')   # pas de requête par vente
 
             clients_dict = {}
             for vente in ventes_impayees:
@@ -3454,6 +3463,15 @@ class VenteViewSet(TenantFilterMixin, viewsets.ModelViewSet):
         if self.action in ['create', 'update', 'partial_update']:
             return VenteCreateSerializer
         return VenteSerializer
+
+    def list(self, request, *args, **kwargs):
+        """?limit=N : seulement les N dernières ventes (ex. « Dernières ventes » de la caisse).
+        Avant, limit était ignoré : la caisse téléchargeait TOUTES les ventes (plusieurs Mo)."""
+        limit = request.query_params.get('limit')
+        if limit and str(limit).isdigit():
+            qs = self.filter_queryset(self.get_queryset()).order_by('-date_vente', '-id')[:min(int(limit), 500)]
+            return Response(self.get_serializer(qs, many=True).data)
+        return super().list(request, *args, **kwargs)
     
     @action(detail=True, methods=['post'])
     def complete(self, request, pk=None):
@@ -3774,12 +3792,19 @@ class VenteViewSet(TenantFilterMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def all_sales(self, request):
-        """Retourne toutes les ventes (web + mobiles) combinées"""
+        """Retourne toutes les ventes (web + mobiles) combinées.
+        ?depuis=AAAA-MM-JJ : seulement les ventes depuis ce jour (liste de l'écran Ventes : 90 jours
+        par défaut ; avant, tout l'historique à chaque ouverture de l'onglet)."""
         from API.distribution_models import VenteTourneeMobile
+        from django.utils.dateparse import parse_date
+        depuis = parse_date(str(request.query_params.get('depuis') or ''))
 
         # Ventes web
         web_sales = []
-        for v in self.get_queryset():
+        ventes_web = self.get_queryset()
+        if depuis:
+            ventes_web = ventes_web.filter(date_vente__date__gte=depuis)
+        for v in ventes_web:
             web_sales.append({
                 'id': v.id,
                 'source': 'web',
@@ -3820,6 +3845,8 @@ class VenteViewSet(TenantFilterMixin, viewsets.ModelViewSet):
             else:
                 mobiles_qs = mobiles_qs.filter(sans_entreprise)
         try:
+            if depuis:
+                mobiles_qs = mobiles_qs.filter(date_vente__date__gte=depuis)
             for vm in mobiles_qs.select_related('client', 'tournee').order_by('-date_vente'):
                 # Espèces : l'app enregistre l'argent reçu et, à part, la monnaie rendue.
                 paye = float(vm.montant_paye or 0) - float(getattr(vm, 'montant_rendu', 0) or 0)
@@ -4688,11 +4715,44 @@ class SystemConfigView(APIView):
             return Response({'error': str(e)}, status=500)
 
 class IsAdminOrReadOnlyAuthenticated(permissions.BasePermission):
-    """Allow authenticated users to read; only staff can write."""
+    """Paramètres de l'entreprise (devises, taux, secteurs, types de prix) : lecture pour tout
+    utilisateur connecté (l'application mobile lit secteurs et types de prix), modification
+    réservée aux administrateurs du bureau — même règle que SystemConfigView.put : superutilisateur,
+    ou is_staff qui n'est pas un livreur. Avant : secteurs / types de prix modifiables par
+    n'importe quel compte connecté, devises / taux par un livreur is_staff."""
+    message = ("Seul un administrateur peut modifier ce paramètre. Pour corriger : demandez "
+               "à un administrateur de faire la modification.")
+
+    message_partage = ("Seul un super-administrateur peut modifier un paramètre partagé par toutes "
+                       "les entreprises. Pour corriger : créez votre propre élément dans votre "
+                       "entreprise, ou désactivez-le seulement si c'est le vôtre.")
+
     def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
         if request.method in permissions.SAFE_METHODS:
-            return request.user and request.user.is_authenticated
-        return request.user and request.user.is_staff
+            return True
+        from .securite_encaissements import livreur_connecte
+        if not (user.is_superuser or (user.is_staff and livreur_connecte(user) is None)):
+            return False
+        # Modèles sans entreprise (devises, taux) : partagés par toutes -> super-administrateur
+        if not getattr(view, 'ecriture_par_entreprise', False) and not user.is_superuser:
+            self.message = self.message_partage
+            return False
+        return True
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in permissions.SAFE_METHODS or request.user.is_superuser:
+            return True
+        company_id = getattr(obj, 'company_id', None)
+        if company_id is None:
+            # Objet partagé (company vide, ex. type DETAIL) : super-administrateur seulement
+            self.message = self.message_partage
+            return False
+        from .tenant import entreprise_de
+        company = entreprise_de(request)
+        return company is not None and company.pk == company_id
 
 class CurrencyViewSet(viewsets.ModelViewSet):
     queryset = Currency.objects.all()
@@ -4769,7 +4829,9 @@ class ExchangeRateViewSet(viewsets.ModelViewSet):
         from_currency_id = request.data.get('from_currency')
         to_currency_id = request.data.get('to_currency')
         rate = request.data.get('rate')
-        date = request.data.get('date', timezone.now().date())
+        # Date du jour (date, pas datetime : un datetime faisait échouer la réponse en 500
+        # « Expected a `date`, but got a `datetime` » alors que le taux était enregistré)
+        date = request.data.get('date') or timezone.localdate()
         try:
             log_event(request, 'exchange_rate.upsert', target=None, metadata={'from': from_currency_id, 'to': to_currency_id, 'rate': rate, 'date': str(date)})
         except Exception:
@@ -5185,7 +5247,9 @@ class CodePrixViewSet(TenantFilterMixin, viewsets.ModelViewSet):
     l'utilisateur + anciens codes partagés (avant : ceux de toutes les entreprises)."""
     queryset = CodePrix.objects.all().order_by('ordre', 'libelle')
     serializer_class = CodePrixSerializer
-    permission_classes = [IsAuthenticated]
+    # Lecture : tout utilisateur connecté ; écriture : administrateur (codes partagés : super-admin)
+    permission_classes = [IsAdminOrReadOnlyAuthenticated]
+    ecriture_par_entreprise = True
     filterset_fields = ['is_active', 'is_default']
 
     def perform_create(self, serializer):
@@ -5211,8 +5275,44 @@ class TypePrixViewSet(TenantFilterMixin, viewsets.ModelViewSet):
     (avant : ceux de toutes les entreprises)."""
     queryset = TypePrix.objects.all().order_by('ordre', 'libelle')
     serializer_class = TypePrixSerializer
-    permission_classes = [IsAuthenticated]
+    # Lecture : tout utilisateur connecté (mobile) ; modification : administrateurs seulement
+    permission_classes = [IsAdminOrReadOnlyAuthenticated]
+    ecriture_par_entreprise = True   # l'administrateur d'entreprise écrit ses propres types
     filterset_fields = ['is_active', 'is_default']
+
+    def partial_update(self, request, *args, **kwargs):
+        """Étoile « par défaut » sur un ancien type partagé (ex. DETAIL) par un administrateur
+        d'entreprise : on ne modifie pas le type partagé, on retire seulement le défaut propre
+        à l'entreprise (le type partagé redevient alors le défaut affiché)."""
+        from .tenant import entreprise_de
+        if (not request.user.is_superuser and set(request.data.keys()) == {'is_default'}
+                and request.data.get('is_default') in (True, 'true', 'True', 1, '1')):
+            instance = self.get_queryset().filter(pk=kwargs.get('pk')).first()
+            if instance is not None and instance.company_id is None and instance.is_default:
+                company = entreprise_de(request)
+                if company is not None:
+                    TypePrix.objects.filter(company=company, is_default=True).update(is_default=False)
+                return Response(self.get_serializer(instance).data)
+        return super().partial_update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        """Refus clair (400) si le type est encore utilisé par des prix (avant : 500 ProtectedError)."""
+        from django.db.models import ProtectedError
+        instance = self.get_object()
+        nb_prix = instance.prix.count()
+        nb_clients = instance.clients.count()
+        if nb_prix:
+            utilise = f"{nb_prix} prix" + (f" et {nb_clients} client(s)" if nb_clients else "")
+            return Response({'error': (
+                f"Ce type de prix est utilisé par {utilise}. Pour corriger : désactivez-le "
+                "(bouton œil) au lieu de le supprimer, ou supprimez d'abord ses prix.")},
+                status=status.HTTP_400_BAD_REQUEST)
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response({'error': (
+                "Ce type de prix est encore utilisé. Pour corriger : désactivez-le "
+                "(bouton œil) au lieu de le supprimer.")}, status=status.HTTP_400_BAD_REQUEST)
 
     def perform_create(self, serializer):
         from .tenant import entreprise_de
@@ -5223,7 +5323,14 @@ class TypePrixViewSet(TenantFilterMixin, viewsets.ModelViewSet):
             pass
 
     def perform_update(self, serializer):
+        from .tenant import entreprise_de
         obj = serializer.save()
+        if obj.is_default and obj.company_id is None:
+            # Ancien type partagé choisi par défaut : il remplace le type par défaut propre à
+            # l'entreprise (TypePrix.save ne retire le défaut que dans la même entreprise).
+            company = entreprise_de(self.request)
+            if company is not None:
+                TypePrix.objects.filter(company=company, is_default=True).update(is_default=False)
         try:
             log_event(self.request, 'typeprix.update', target=obj, metadata={'code': obj.code})
         except Exception:
@@ -6144,7 +6251,9 @@ class SecteurViewSet(TenantFilterMixin, viewsets.ModelViewSet):
     """ViewSet pour la gestion des secteurs géographiques/commerciaux"""
     queryset = Secteur.objects.all().order_by('nom')
     serializer_class = SecteurSerializer
-    permission_classes = [IsAuthenticated]
+    # Lecture : tout utilisateur connecté (mobile) ; modification : administrateurs seulement
+    permission_classes = [IsAdminOrReadOnlyAuthenticated]
+    ecriture_par_entreprise = True   # l'administrateur d'entreprise écrit ses propres secteurs
     pagination_class = None
 
     def get_queryset(self):

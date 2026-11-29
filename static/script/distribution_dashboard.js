@@ -42,13 +42,22 @@ function ddLoadDashboardData() {
 
     console.log('[DISTRIBUTION] Loading dashboard data from API endpoints...');
 
-    // Charger toutes les données depuis les endpoints de distribution
+    // Seulement la période affichée (avant : tout l'historique des tournées et des arrêts)
+    let debutPeriode = dateFrom, finPeriode = dateTo;
+    if (!(dateFrom && dateTo)) {
+        const c = new Date(); c.setDate(c.getDate() - (parseInt(period) || 30));
+        debutPeriode = c.toISOString().split('T')[0];
+        const f = new Date(); f.setDate(f.getDate() + 365);   // tournées planifiées à venir incluses
+        finPeriode = f.toISOString().split('T')[0];
+    }
+    const qPeriode = 'date_debut=' + encodeURIComponent(debutPeriode) + (finPeriode ? '&date_fin=' + encodeURIComponent(finPeriode) : '');
+
     Promise.all([
-        fetch('/API/distribution/tournees/', { credentials: 'same-origin' }).then(r => {
+        fetch('/API/distribution/tournees/?' + qPeriode, { credentials: 'same-origin' }).then(r => {
             if (!r.ok) throw new Error('Erreur tournees: ' + r.status);
             return r.json();
         }),
-        fetch('/API/distribution/arrets/', { credentials: 'same-origin' }).then(r => {
+        fetch('/API/distribution/arrets/?' + qPeriode, { credentials: 'same-origin' }).then(r => {
             if (!r.ok) throw new Error('Erreur arrets: ' + r.status);
             return r.json();
         }),

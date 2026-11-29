@@ -443,7 +443,7 @@
 
   function setupPrintRetour(){
     // Event listener pour les boutons d'impression (délégation d'événement)
-    $(document).on('click', '.btn-print-retour', function(){
+    $(document).off('click.mouvements', '.btn-print-retour').on('click.mouvements', '.btn-print-retour', function(){
       const $btn = $(this);
 
       // Récupérer les données depuis les attributs data-*
@@ -484,6 +484,8 @@
 
   function init(){
     if (!$('#tmouv').length) return; // not on mouvements page
+    if ($('#tmouv').data('mvInit')) return; // déjà initialisé pour cet affichage
+    $('#tmouv').data('mvInit', true);
     // Ensure selects exist before loading
     Promise.all([
       loadProducts(['#mv_transfer_produit', '#mv_loss_produit', '#mv_outflow_produit', '#mv_return_produit']),
@@ -499,4 +501,7 @@
   }
 
   $(document).ready(init);
+  // Réouverture de la page (script déjà chargé : redirect.js ne le ré-exécute pas) ; avant, les
+  // listes (produits, dépôts) restaient vides quand on revenait sur Mouvements
+  document.addEventListener('fragment:loaded', function(){ init(); });
 })();
