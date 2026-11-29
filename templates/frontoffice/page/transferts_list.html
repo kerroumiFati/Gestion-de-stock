@@ -296,6 +296,14 @@
                             <td>
                                 {% if transfert.statut == "brouillon" %}
                                 <span class="badge badge-secondary">{% trans "Brouillon" %}</span>
+                                {% if transfert.pk %}
+                                <button type="button" class="btn btn-sm btn-outline-danger ml-2 btn-annuler-transfert"
+                                        data-id="{{ transfert.pk }}" data-numero="{{ transfert.numero }}"
+                                        title="{% trans 'Annuler ce brouillon (aucun stock déplacé)' %}"
+                                        onclick="event.stopPropagation(); annulerTransfert(this)">
+                                    <i class="fa fa-times"></i> {% trans "Annuler" %}
+                                </button>
+                                {% endif %}
                                 {% elif transfert.statut == "valide" %}
                                 <span class="badge badge-success">{% trans "Validé" %}</span>
                                 {% elif transfert.statut == "en_transit" %}
@@ -420,24 +428,56 @@ function toggleDetails(transfertId) {
     }
 }
 
-// Fonction pour gérer la pagination et les filtres
+// Fonction pour gérer la pagination et les filtres.
+// Avant : le HTML était injecté sans ré-exécuter les scripts ; les listes de filtre (statut,
+// source, destination) n'étaient plus reliées et ne s'ouvraient plus après le 1er filtre.
+// Maintenant : rechargement via show() qui ré-initialise la page.
 function loadTransfertsPage(page) {
+    const params = {};
     const statut = document.getElementById('statut')?.value || '';
     const source = document.getElementById('source')?.value || '';
     const destination = document.getElementById('destination')?.value || '';
+    if (page && page > 1) params.page = page;
+    if (statut) params.statut = statut;
+    if (source) params.source = source;
+    if (destination) params.destination = destination;
+    if (typeof window.show === 'function') {
+        window.show('transferts_list', { params: params, push: false });
+        return;
+    }
+    window.location.href = '/page/transferts_list/?' + new URLSearchParams(params).toString();
+}
 
-    let url = '/page/transferts_list/?page=' + page;
-    if (statut) url += '&statut=' + statut;
-    if (source) url += '&source=' + source;
-    if (destination) url += '&destination=' + destination;
+function transfertsCsrf() {
+    const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : '';
+}
 
-    // Recharger le contenu via fetch
-    fetch(url)
-        .then(res => res.text())
-        .then(html => {
-            document.getElementById('main-content').innerHTML = html;
+// Annuler un bon de transfert resté en brouillon (aucun stock n'a bougé)
+function annulerTransfert(btn) {
+    const id = btn.getAttribute('data-id');
+    const numero = btn.getAttribute('data-numero');
+    if (!confirm('Annuler le transfert ' + numero + ' ?\n\nC\'est un brouillon : aucun stock n\'a été déplacé.')) return;
+    btn.disabled = true;
+    const body = new FormData();
+    body.append('motif', 'Brouillon annulé depuis la liste des transferts');
+    fetch('/stock/transferts/' + encodeURIComponent(id) + '/annuler/', {
+        method: 'POST', body: body, credentials: 'same-origin',
+        headers: { 'X-CSRFToken': transfertsCsrf(), 'X-Requested-With': 'XMLHttpRequest' }
+    })
+        .then(res => res.json().catch(() => ({ success: false, message: "Annulation impossible pour le moment. Actualisez la page puis réessayez." })))
+        .then(data => {
+            alert(data.message || (data.success ? 'Transfert annulé.' : 'Annulation impossible.'));
+            if (data.success) {
+                loadTransfertsPage(1);
+            } else {
+                btn.disabled = false;
+            }
         })
-        .catch(err => console.error('Erreur de chargement:', err));
+        .catch(() => {
+            alert("Annulation impossible : vérifiez la connexion puis réessayez.");
+            btn.disabled = false;
+        });
 }
 
 // ============================================
@@ -471,7 +511,9 @@ function loadTransfertsPage(page) {
             setupCustomSelect(config);
         });
 
-        // Fermer tous les dropdowns quand on clique ailleurs
+        // Fermer tous les dropdowns quand on clique ailleurs (un seul écouteur, même après rechargements)
+        if (window.__transfertsListCloseBound) return finishInit();
+        window.__transfertsListCloseBound = true;
         document.addEventListener('click', function(e) {
             if (!e.target.closest('.custom-select-container')) {
                 selectConfigs.forEach(function(config) {
@@ -482,8 +524,11 @@ function loadTransfertsPage(page) {
                 });
             }
         });
+        finishInit();
+    }
 
-        // Mettre à jour le texte des triggers avec les valeurs sélectionnées
+    // Mettre à jour le texte des triggers avec les valeurs sélectionnées
+    function finishInit() {
         selectConfigs.forEach(function(config) {
             var hiddenSelect = document.getElementById(config.hiddenId);
             var optionsContainer = document.getElementById(config.optionsId);
@@ -622,13 +667,17 @@ function loadTransfertsPage(page) {
         initTransfertCustomSelects();
     }
 
-    // For dynamic loading
-    document.addEventListener('fragment:loaded', function(e) {
-        if (e && e.detail && e.detail.name === 'transferts_list') {
-            initialized = false;
-            initTransfertCustomSelects();
-        }
-    });
+    // For dynamic loading : le script est ré-exécuté à chaque affichage, il s'initialise lui-même ;
+    // un seul écouteur global (sinon un par visite).
+    if (!window.__transfertsListFragmentBound) {
+        window.__transfertsListFragmentBound = true;
+        document.addEventListener('fragment:loaded', function(e) {
+            if (e && e.detail && e.detail.name === 'transferts_list' && typeof window.__initTransfertsSelects === 'function') {
+                window.__initTransfertsSelects();
+            }
+        });
+    }
+    window.__initTransfertsSelects = function() { initialized = false; initTransfertCustomSelects(); };
 
     setTimeout(function() {
         if (!initialized) {

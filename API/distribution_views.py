@@ -1194,6 +1194,7 @@ class TourneeViewSet(viewsets.ModelViewSet):
 
         return Response({
             'message': 'Tournée terminée',
+            'taux_reussite': tournee.stats().get('taux_reussite', 0),
             'tournee': TourneeSerializer(tournee).data
         })
 
@@ -1430,6 +1431,11 @@ class ArretTourneeViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        # Un livreur ne voit et ne modifie que les arrêts de SES tournées
+        from .securite_encaissements import livreur_limite_a_ses_donnees
+        moi = livreur_limite_a_ses_donnees(self.request)
+        if moi is not None:
+            queryset = queryset.filter(tournee__livreur=moi)
         tournee_id = self.request.query_params.get('tournee')
 
         if tournee_id:

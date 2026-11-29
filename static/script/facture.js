@@ -2,6 +2,7 @@
   const API_BASE = '/API';
   const $ = window.jQuery;
   let facturesDataTable = null;
+  let facturesDemande = 0;
 
   function asList(resp){
     if(Array.isArray(resp)) return resp;
@@ -56,9 +57,12 @@
       return;
     }
     console.log('[Facture.js] Loading factures list...');
+    // Deux rechargements rapprochés (ouverture + création) : seule la DERNIÈRE réponse s'affiche.
+    const demande = ++facturesDemande;
 
     $.ajax({ url: API_BASE + '/factures/?page_size=100', method: 'GET', dataType: 'json' })
       .done(function(data){
+        if(demande !== facturesDemande) return;
         console.log('[Facture.js] API response:', data);
         const rows = asList(data);
         console.log('[Facture.js] Factures count:', rows.length);
@@ -76,9 +80,16 @@
           ];
         });
 
-        // Détruire l'ancienne instance DataTables si elle existe
+        // Tableau déjà en place sur cette page : on remplace ses lignes. Le détruire pendant
+        // qu'il charge encore sa traduction plantait (« reading 'parentNode' ») et la liste
+        // ne se mettait plus à jour.
+        if(facturesDataTable && $.fn.dataTable.isDataTable($table[0])){
+          facturesDataTable.clear().rows.add(tableData).draw(false);
+          updateTotalsSummary(rows);
+          return;
+        }
         if(facturesDataTable){
-          facturesDataTable.destroy();
+          try { facturesDataTable.destroy(); } catch(e) { /* ancienne page déjà retirée */ }
           facturesDataTable = null;
         }
 

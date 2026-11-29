@@ -370,7 +370,9 @@
       data: JSON.stringify({
         produit_id: produitId,
         quantite: quantite,
-        type_prix_id: typePrixId  // Envoyer le type de prix sélectionné
+        type_prix_id: typePrixId,  // Envoyer le type de prix sélectionné
+        // Client : une promotion déjà utilisée le nombre de fois permis par client ne s'applique plus
+        client_id: parseInt($('#vente_client').val() || '0', 10) || null
       }),
       dataType: 'json'
     });
@@ -739,6 +741,22 @@
     $('#vente_status').text('');
   }
 
+  // Date/heure d'une vente à l'heure locale (Algérie). Le serveur enregistre en UTC
+  // (TIME_ZONE='UTC') : sans conversion, le détail affichait l'heure UTC.
+  function fmtDateHeureLocale(val){
+    const s = (val || '').toString();
+    if(!s) return '';
+    // Sans fuseau (ex. « 2026-11-29T10:00:00 ») : affichage tel quel, comme avant
+    if(!/(Z|[+-]\d\d:?\d\d)$/.test(s)) return s.replace('T',' ').slice(0,16);
+    const d = new Date(s);
+    if(isNaN(d)) return s.replace('T',' ').slice(0,16);
+    try {
+      return d.toLocaleString('fr-FR', { timeZone: 'Africa/Algiers', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch(e){
+      return d.toLocaleString('fr-FR');
+    }
+  }
+
   function saveSale(isFinal){
     const payload = buildSalePayload(); if(!payload) return;
     // Ensure types for nested lines
@@ -769,9 +787,10 @@
         dbg('Sale created successfully:', resp);
         const id = resp.id; const num = resp.numero || id;
         const statusText = isFinal ? 'finalisée' : 'enregistrée en brouillon';
+        // clearSale() vide #vente_status : afficher la confirmation APRÈS
+        clearSale();
         $('#vente_status').text('Vente '+statusText+' (#'+num+')')
           .removeClass('text-danger').addClass('text-success');
-        clearSale();
         // refresh list and stats, then switch to list tab
         dbg('Reloading sales list after creation...');
         loadSalesList();
@@ -1181,7 +1200,7 @@
     html += '<div class="card border-primary mb-3">';
     html += '<div class="card-header bg-primary text-white"><i class="fa fa-info-circle"></i> Informations générales</div>';
     html += '<div class="card-body">';
-    html += '<p class="mb-2"><strong><i class="fa fa-calendar"></i> Date:</strong> '+(sale.date_vente || '').toString().replace('T',' ').slice(0,16)+'</p>';
+    html += '<p class="mb-2"><strong><i class="fa fa-calendar"></i> Date:</strong> '+fmtDateHeureLocale(sale.date_vente)+'</p>';
     html += '<p class="mb-2"><strong><i class="fa fa-user"></i> Client:</strong> '+(sale.client_nom || '')+'</p>';
     if(sale.tournee){
       html += '<p class="mb-2"><strong><i class="fa fa-truck"></i> Tournée:</strong> '+(sale.tournee_numero || sale.tournee)+'</p>';
@@ -1437,7 +1456,7 @@
     html += '<div class="card border-primary mb-3">';
     html += '<div class="card-header bg-primary text-white"><i class="fa fa-info-circle"></i> Informations générales</div>';
     html += '<div class="card-body">';
-    html += '<p class="mb-2"><strong><i class="fa fa-calendar"></i> Date:</strong> '+(sale.date_vente || '').toString().replace('T',' ').slice(0,16)+'</p>';
+    html += '<p class="mb-2"><strong><i class="fa fa-calendar"></i> Date:</strong> '+fmtDateHeureLocale(sale.date_vente)+'</p>';
     html += '<p class="mb-2"><strong><i class="fa fa-user"></i> Client:</strong> '+(sale.client_nom || '')+' '+(sale.client_prenom || '')+'</p>';
     const statutVente = sale.statut === 'completed' ? 'Finalisée' : (sale.statut === 'draft' ? 'Brouillon' : sale.statut);
     html += '<p class="mb-2"><strong><i class="fa fa-file-alt"></i> Statut de la vente:</strong> <span class="badge badge-'+(sale.statut==='completed'?'success':'warning')+'">'+statutVente+'</span></p>';
@@ -1779,6 +1798,41 @@
 
     if(!montant || montant <= 0) {
       alert('Veuillez saisir un montant valide');
+      return;
+    }
+
+    // Vente faite par un livreur (« mobile_12 ») : règlement enregistré comme sur le téléphone
+    // (même calcul de caisse et de reste à payer). Avant : envoyé aux paiements des ventes du
+    // bureau, qui attendent un numéro → erreur serveur, paiement impossible depuis le PC.
+    if(String(venteId).startsWith('mobile_')) {
+      const typeMobile = { cash: 'especes', check: 'cheque' }[moyen];
+      if(!typeMobile) {
+        alert('Vente du livreur : le règlement se fait en espèces ou par chèque.');
+        return;
+      }
+      $.ajax({
+        url: '/API/distribution/ventes/encaisser/',
+        method: 'POST',
+        contentType: 'application/json',
+        headers: { 'X-CSRFToken': getCSRFToken() },
+        data: JSON.stringify({
+          app_id: 'pc-' + venteId + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+          vente: String(venteId).replace('mobile_', ''),
+          montant: montant,
+          type_paiement: typeMobile,
+          date_paiement: new Date().toISOString(),
+          tournee: null
+        }),
+        dataType: 'json'
+      }).done(function(){
+        $('#addPaymentModal').modal('hide');
+        alert('Paiement enregistré avec succès!');
+        loadSalesList();
+        if($('#saleDetailsModal').hasClass('show')) { showSaleDetailsModal(venteId); }
+      }).fail(function(xhr){
+        const j = xhr.responseJSON || {};
+        alert('Paiement non enregistré : ' + (j.error || j.detail || xhr.statusText));
+      });
       return;
     }
 

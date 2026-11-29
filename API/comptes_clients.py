@@ -290,9 +290,16 @@ def suivi_bons(clients, du=None, au=None):
     reste que documents_dus (ventes téléphone, ventes bureau validées, commandes livrées).
     Renvoie {'bons': [...], 'clients': {id: {...}}} ; la dette antérieure (sans date) et la
     situation globale du client sont données à part, sans filtre de période."""
-    from django.db.models import Max
+    from django.db.models import Max, OuterRef, Subquery
     from API.models import Vente
-    from API.distribution_models import VenteTourneeMobile, CommandeClient
+    from API.distribution_models import VenteTourneeMobile, CommandeClient, EncaissementVente, EncaissementCommande
+
+    # Colonne « Mode » : mode du DERNIER paiement s'il y en a un, sinon le type du bon. Avant :
+    # toujours le type du bon (« À crédit » affiché pour une vente à crédit payée par chèque).
+    dernier_mode_vm = Subquery(EncaissementVente.objects.filter(vente=OuterRef('pk'))
+                               .order_by('-date_paiement', '-id').values('type_paiement')[:1])
+    dernier_mode_cmd = Subquery(EncaissementCommande.objects.filter(commande=OuterRef('pk'))
+                                .order_by('-date_paiement', '-id').values('type_paiement')[:1])
 
     infos = {c['id']: c for c in clients.values('id', 'nom', 'prenom', 'telephone', 'solde')}
     ids = list(infos)
@@ -324,11 +331,12 @@ def suivi_bons(clients, du=None, au=None):
 
     # Ventes faites sur le téléphone (payé - rendu = argent gardé)
     for v in (periode(VenteTourneeMobile.objects.filter(client_id__in=ids), 'date_vente')
-              .select_related('tournee__livreur').annotate(der=Max('encaissements__date_paiement'))):
+              .select_related('tournee__livreur').annotate(der=Max('encaissements__date_paiement'),
+                                                            mode_der=dernier_mode_vm)):
         recu = _d(v.montant_paye) - _d(v.montant_rendu)
         livreur = v.tournee.livreur.nom if v.tournee_id and v.tournee.livreur_id else ''
         ajouter(f'vm-{v.pk}', 'vente', 'Vente directe', v.numero_vente, v.client_id, v.date_vente, livreur,
-                v.montant_total, recu, v.der or (v.date_vente if recu > CENT else None), v.type_paiement)
+                v.montant_total, recu, v.der or (v.date_vente if recu > CENT else None), v.mode_der or v.type_paiement)
 
     # Ventes faites au bureau (validées)
     modes_pc = {'cash': 'especes', 'check': 'cheque', 'card': 'carte', 'transfer': 'virement', 'credit': 'credit'}
@@ -337,20 +345,23 @@ def suivi_bons(clients, du=None, au=None):
         paiements = list(v.paiements.all())
         paye = sum((_d(p.montant) for p in paiements), Z)
         der = max((p.date_paiement for p in paiements), default=None)
+        dernier = max(paiements, key=lambda p: (p.date_paiement, p.pk), default=None)
+        mode = dernier.moyen_paiement if dernier else v.type_paiement
         ajouter(f'vpc-{v.pk}', 'vente_pc', 'Vente (bureau)', v.numero, v.client_id, v.date_vente, '',
-                v.total_ttc, paye, der, modes_pc.get(v.type_paiement, v.type_paiement))
+                v.total_ttc, paye, der, modes_pc.get(mode, mode))
 
     # Commandes livrées (date = date de livraison, sinon date de commande)
     from django.db.models.functions import Coalesce
     cmds = (CommandeClient.objects.filter(client_id__in=ids, statut='delivered')
             .annotate(jour=Coalesce('date_livraison_reelle', 'date_commande'))
-            .select_related('passee_par', 'livreur').annotate(der=Max('encaissements__date_paiement')))
+            .select_related('passee_par', 'livreur').annotate(der=Max('encaissements__date_paiement'),
+                                                              mode_der=dernier_mode_cmd))
     for c in periode(cmds, 'jour'):
         vendeur = (c.passee_par or c.livreur).nom if (c.passee_par_id or c.livreur_id) else ''
         ajouter(f'cmd-{c.pk}', 'commande', 'Commande livrée', c.reference, c.client_id, c.jour, vendeur,
                 c.montant_total_ttc, c.montant_paye,
                 (c.der or c.date_paiement or c.jour) if _d(c.montant_paye) > CENT else None,
-                c.type_paiement)
+                c.mode_der or c.type_paiement)
 
     bons.sort(key=lambda b: _date_tri(b['date']), reverse=True)
 

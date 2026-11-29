@@ -361,6 +361,17 @@ class ProduitSerializer(serializers.ModelSerializer):
             company = self.instance.company
 
         errors = {}
+        # Le formulaire produit exige toujours un code-barres (seul l'import accepte un
+        # produit sans code-barres, enregistré à NULL ; un tel produit reste modifiable
+        # sans en ajouter un).
+        if 'code_barre' in attrs or (self.instance is None and not self.partial):
+            cb = attrs.get('code_barre')
+            cb = str(cb).strip() if cb is not None else ''
+            sans_cb_autorise = self.instance is not None and not self.instance.code_barre
+            if not cb and not sans_cb_autorise:
+                errors['code_barre'] = "Le code-barres est obligatoire : saisissez-le ou scannez-le."
+            elif 'code_barre' in attrs:
+                attrs['code_barre'] = cb or None
         for field, label in (('reference', 'cette référence'), ('code_barre', 'ce code-barres')):
             value = attrs.get(field)
             if value in (None, ''):
@@ -974,6 +985,18 @@ class VenteCreateSerializer(serializers.ModelSerializer):
             if insuffisants:
                 raise serializers.ValidationError({'detail': 'Stock insuffisant', 'lignes': insuffisants})
 
+            # Promotions : « Usage max » / « Usage par client » atteints -> la promo ne s'applique plus
+            client_vente = validated_data.get('client')
+            vues = set()
+            for ld in lignes_data:
+                promo = ld.get('promotion')
+                if promo is None or promo.pk in vues:
+                    continue
+                vues.add(promo.pk)
+                if promo.usage_epuise(client_vente):
+                    raise serializers.ValidationError({'detail': promo.message_usage_epuise(client_vente),
+                                                       'promotion': promo.pk})
+
         with transaction.atomic():
             vente = Vente.objects.create(**validated_data)
 
@@ -1039,6 +1062,8 @@ class VenteCreateSerializer(serializers.ModelSerializer):
             # Vente créée directement validée (hors crédit) : payée à la validation
             req = self.context.get('request') if hasattr(self, 'context') else None
             vente.enregistrer_paiement_validation(getattr(req, 'user', None) if req and req.user.is_authenticated else None)
+            # Vente finalisée : compteur d'utilisation des promotions (une fois par vente)
+            vente.enregistrer_usage_promotions()
             return vente
     
     def update(self, instance, validated_data):

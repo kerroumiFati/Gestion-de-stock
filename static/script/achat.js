@@ -55,6 +55,25 @@
       });
   }
 
+  // Colisage (unités par carton) des produits : pré-remplit « Pièces par carton » en achat par carton
+  var colisageParProduit = {};
+  function prefillColisage(){
+    if(($('#unite_achat').val()||'') !== 'carton') return;
+    var pid = String($('#sproduit').val()||'');
+    if(!pid) return;
+    function appliquer(upc){
+      upc = parseInt(upc, 10);
+      if(upc > 0 && String($('#sproduit').val()||'') === pid){
+        $('#pieces_par_carton').val(upc);
+        if(typeof window.calculateAchatTotal === 'function') window.calculateAchatTotal();
+      }
+    }
+    if(colisageParProduit[pid] !== undefined){ appliquer(colisageParProduit[pid]); return; }
+    $.ajax({ url: API_PRODUITS + encodeURIComponent(pid) + '/', method: 'GET', dataType: 'json' })
+      .done(function(p){ colisageParProduit[pid] = parseInt(p && p.unites_par_carton, 10) || 0; appliquer(colisageParProduit[pid]); });
+  }
+  window.achatPrefillColisage = prefillColisage;
+
   function loadProduits(query){
     const $sel = $('#sproduit');
     if(!$sel.length){ dbg('loadProduits: #sproduit not found, skip'); return; }
@@ -73,6 +92,7 @@
         list.forEach(function(p){
           const label = (p.reference ? (p.reference + ' - ') : '') + (p.designation || 'Produit #' + p.id);
           $('<option>').val(p.id).text(label).appendTo($sel);
+          if(p.unites_par_carton !== undefined) colisageParProduit[String(p.id)] = parseInt(p.unites_par_carton, 10) || 0;
         });
         // si un seul résultat, sélectionner automatiquement
         if(list.length === 1){ $sel.val(list[0].id); }
@@ -437,6 +457,8 @@
     });
     // reactive total calc
     $(document).off('input', '#quantite, #prix_achat').on('input', '#quantite, #prix_achat', updateTotalAchat);
+    // produit choisi -> Colisage pré-rempli (mode carton)
+    $(document).off('change.colisage').on('change.colisage', '#section-achat #sproduit', prefillColisage);
     loadFournisseurs();
     loadWarehouses();
     bindProduitFilters();

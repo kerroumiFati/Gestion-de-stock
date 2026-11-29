@@ -1,6 +1,6 @@
 {% load static %}
 {% load i18n %}
-<script src="{% static 'script/achat.js' %}" type="text/javascript"></script>
+<script src="{% static 'script/achat.js' %}?v=20261129" type="text/javascript"></script>
 
 <style>
 /* Custom Select Dropdown avec scroll pour Achats */
@@ -895,6 +895,8 @@ function toggleAchatParCarton() {
         // Réinitialiser les valeurs
         document.getElementById('quantite').value = 0;
         prixCartonInput.value = '';
+        // Pièces par carton = Colisage du produit choisi (modifiable)
+        if (typeof window.achatPrefillColisage === 'function') window.achatPrefillColisage();
     } else {
         // Mode Pièce : on saisit le prix par pièce
         qteCartonContainer.style.display = 'none';

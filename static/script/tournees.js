@@ -1109,15 +1109,26 @@ function trnDemarrerTournee(id) {
             'X-CSRFToken': getCookie('csrftoken')
         }
     })
-    .then(response => response.json())
-    .then(result => {
+    .then(async response => ({ ok: response.ok, statut: response.status, result: await response.json().catch(() => ({})) }))
+    .then(({ ok, statut, result }) => {
         loadTournees();
-        showMessage('Tournée démarrée', 'success');
+        if (ok) showMessage('Tournée démarrée', 'success');
+        else trnMessageRefus(statut, result, 'Démarrage refusé');
     })
     .catch(error => {
         console.error('Erreur:', error);
         showMessage('Erreur lors du démarrage', 'error');
     });
+}
+
+// Refus du serveur : 4xx = ce qu'il faut corriger ; sinon message générique + référence
+function trnMessageRefus(statut, result, titre) {
+    if (statut >= 400 && statut < 500 && result && (result.error || result.detail)) {
+        showMessage(`À faire : ${result.error || result.detail}`, 'action');
+    } else {
+        const ref = result && result.reference ? ` (référence ${result.reference})` : '';
+        showMessage(`${titre} : problème technique ou de connexion. Vérifiez avec le support${ref}.`, 'error');
+    }
 }
 
 // Terminer une tournée
@@ -1130,10 +1141,12 @@ function trnTerminerTournee(id) {
             'X-CSRFToken': getCookie('csrftoken')
         }
     })
-    .then(response => response.json())
-    .then(result => {
+    .then(async response => ({ ok: response.ok, statut: response.status, result: await response.json().catch(() => ({})) }))
+    .then(({ ok, statut, result }) => {
         loadTournees();
-        showMessage(`Tournée terminée - Taux de réussite: ${result.taux_reussite}%`, 'success');
+        if (!ok) { trnMessageRefus(statut, result, 'Fin de tournée refusée'); return; }
+        const taux = (result.taux_reussite ?? (result.tournee && result.tournee.taux_reussite));
+        showMessage(taux != null ? `Tournée terminée - Taux de réussite : ${taux}%` : 'Tournée terminée', 'success');
     })
     .catch(error => {
         console.error('Erreur:', error);
@@ -2172,6 +2185,8 @@ function showMessage(message, type) {
         notification.style.background = '#10b981';
     } else if (type === 'error') {
         notification.style.background = '#ef4444';
+    } else if (type === 'action') {
+        notification.style.background = '#f59e0b';
     } else {
         notification.style.background = '#3b82f6';
     }

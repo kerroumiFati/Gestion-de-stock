@@ -347,8 +347,9 @@
                             <div class="input-group-prepend">
                                 <span class="input-group-text"><i class="fa fa-search text-muted"></i></span>
                             </div>
-                            <input type="text" id="searchStock" class="form-control"
-                                   placeholder="{% trans 'Référence, produit...' %}" onkeyup="filterStocksTable()">
+                            <input type="text" id="searchStock" class="form-control" value="{{ recherche }}"
+                                   placeholder="{% trans 'Référence, produit...' %}" oninput="scheduleStocksReload()"
+                                   onkeydown="if(event.key==='Enter'){event.preventDefault();reloadStocks(1);}">
                         </div>
                     </div>
 
@@ -357,7 +358,7 @@
                         <label><i class="fa fa-warehouse mr-1"></i> {% trans "Entrepôt" %}</label>
                         <div class="custom-select-container" id="customSelectEntrepot">
                             <div class="custom-select-trigger" id="entrepotTrigger">
-                                <span class="selected-text placeholder">{% trans "Tous" %}</span>
+                                <span class="selected-text {% if not selected_entrepot %}placeholder{% endif %}">{% if selected_entrepot %}{% for e in entrepots %}{% if selected_entrepot == e.id|stringformat:"s" %}{{ e.code }} - {{ e.name }}{% endif %}{% endfor %}{% else %}{% trans "Tous" %}{% endif %}</span>
                                 <i class="fas fa-chevron-down arrow"></i>
                             </div>
                             <div class="custom-select-dropdown" id="entrepotDropdown">
@@ -365,9 +366,9 @@
                                     <input type="text" id="entrepotSearch" placeholder="{% trans 'Rechercher...' %}">
                                 </div>
                                 <div class="custom-select-options" id="entrepotOptions">
-                                    <div class="custom-select-option selected" data-value="">{% trans "Tous" %}</div>
+                                    <div class="custom-select-option {% if not selected_entrepot %}selected{% endif %}" data-value="">{% trans "Tous" %}</div>
                                     {% for e in entrepots %}
-                                    <div class="custom-select-option" data-value="{{ e.code }}">
+                                    <div class="custom-select-option {% if selected_entrepot == e.id|stringformat:'s' %}selected{% endif %}" data-value="{{ e.id }}" data-code="{{ e.code }}">
                                         {{ e.code }} - {{ e.name }}
                                     </div>
                                     {% endfor %}
@@ -377,7 +378,7 @@
                                 <select id="filterEntrepot">
                                     <option value="">{% trans "Tous" %}</option>
                                     {% for e in entrepots %}
-                                    <option value="{{ e.code }}" {% if selected_entrepot == e.id|stringformat:"s" %}selected{% endif %}>
+                                    <option value="{{ e.id }}" {% if selected_entrepot == e.id|stringformat:"s" %}selected{% endif %}>
                                         {{ e.code }} - {{ e.name }}
                                     </option>
                                     {% endfor %}
@@ -389,10 +390,10 @@
                     <!-- Filtre Type entrepôt -->
                     <div class="col-md-3 col-lg-2 mb-3">
                         <label><i class="fa fa-filter mr-1"></i> {% trans "Type" %}</label>
-                        <select id="filterTypeEntrepot" class="form-control" onchange="filterStocksTable()">
+                        <select id="filterTypeEntrepot" class="form-control" onchange="reloadStocks(1)">
                             <option value="">{% trans "Tous les types" %}</option>
-                            <option value="entrepot">{% trans "Entrepôts" %}</option>
-                            <option value="van">{% trans "Vans" %}</option>
+                            <option value="entrepot" {% if type_entrepot == 'entrepot' %}selected{% endif %}>{% trans "Entrepôts" %}</option>
+                            <option value="van" {% if type_entrepot == 'van' %}selected{% endif %}>{% trans "Vans" %}</option>
                         </select>
                     </div>
 
@@ -425,7 +426,7 @@
                     <!-- Masquer vides -->
                     <div class="col-md-2 col-lg-2 mb-3 d-flex align-items-end">
                         <div class="custom-control custom-checkbox">
-                            <input type="checkbox" class="custom-control-input" id="hideEmpty" onchange="filterStocksTable()">
+                            <input type="checkbox" class="custom-control-input" id="hideEmpty" onchange="reloadStocks(1)" {% if hide_empty %}checked{% endif %}>
                             <label class="custom-control-label" for="hideEmpty">
                                 {% trans "Masquer vides" %}
                             </label>
@@ -445,25 +446,25 @@
                     <div class="col-12">
                         <label class="mb-2"><i class="fa fa-tags mr-1"></i> {% trans "Filtrer par statut" %}:</label>
                         <div class="d-flex flex-wrap">
-                            <span class="filter-badge all active" data-status="all" onclick="filterByStatus('all')">
+                            <span class="filter-badge all {% if not statut %}active{% endif %}" data-status="all" onclick="filterByStatus('all')">
                                 <i class="fa fa-list"></i> {% trans "Tous" %}
-                                <span class="count" id="count-all">0</span>
+                                <span class="count" id="count-all">{{ compteurs.all }}</span>
                             </span>
-                            <span class="filter-badge ok" data-status="ok" onclick="filterByStatus('ok')">
+                            <span class="filter-badge ok {% if statut == 'ok' %}active{% endif %}" data-status="ok" onclick="filterByStatus('ok')">
                                 <i class="fa fa-check-circle"></i> OK
-                                <span class="count" id="count-ok">0</span>
+                                <span class="count" id="count-ok">{{ compteurs.ok }}</span>
                             </span>
-                            <span class="filter-badge alert" data-status="alert" onclick="filterByStatus('alert')">
+                            <span class="filter-badge alert {% if statut == 'alert' %}active{% endif %}" data-status="alert" onclick="filterByStatus('alert')">
                                 <i class="fa fa-exclamation-triangle"></i> {% trans "Alerte" %}
-                                <span class="count" id="count-alert">0</span>
+                                <span class="count" id="count-alert">{{ compteurs.alert }}</span>
                             </span>
-                            <span class="filter-badge critical" data-status="critical" onclick="filterByStatus('critical')">
+                            <span class="filter-badge critical {% if statut == 'critical' %}active{% endif %}" data-status="critical" onclick="filterByStatus('critical')">
                                 <i class="fa fa-exclamation-circle"></i> {% trans "Critique" %}
-                                <span class="count" id="count-critical">0</span>
+                                <span class="count" id="count-critical">{{ compteurs.critical }}</span>
                             </span>
-                            <span class="filter-badge rupture" data-status="rupture" onclick="filterByStatus('rupture')">
+                            <span class="filter-badge rupture {% if statut == 'rupture' %}active{% endif %}" data-status="rupture" onclick="filterByStatus('rupture')">
                                 <i class="fa fa-times-circle"></i> {% trans "Rupture" %}
-                                <span class="count" id="count-rupture">0</span>
+                                <span class="count" id="count-rupture">{{ compteurs.rupture }}</span>
                             </span>
                         </div>
                     </div>
@@ -472,11 +473,12 @@
                 <!-- Info résultats -->
                 <div class="row mt-3">
                     <div class="col-12">
-                        <span id="filterResultsInfo"></span>
+                        <span id="filterResultsInfo"><i class="fa fa-info-circle mr-1"></i> <strong>{{ stocks.paginator.count }}</strong> ligne(s){% if stocks.paginator.num_pages > 1 %} • page {{ stocks.number }} sur {{ stocks.paginator.num_pages }}{% endif %}</span>
                     </div>
                 </div>
             </div>
 
+            <div id="stocksResults">
             <!-- Info Type de Prix utilisé -->
             {% if type_prix_utilise %}
             <div class="alert alert-info py-2 mb-3 d-flex align-items-center">
@@ -553,16 +555,11 @@
                         <tr id="emptyRow">
                             <td colspan="7" class="text-center text-muted py-4">
                                 <i class="fa fa-inbox fa-3x d-block mb-3"></i>
-                                {% trans "Aucun stock trouvé" %}
+                                {% if recherche or selected_entrepot or type_entrepot or statut or hide_empty %}{% trans "Aucun résultat pour ces filtres" %}{% else %}{% trans "Aucun stock trouvé" %}{% endif %}
                             </td>
                         </tr>
                         {% endfor %}
-                        <tr id="noResultsRow" style="display: none;">
-                            <td colspan="7" class="text-center text-muted py-4">
-                                <i class="fa fa-filter fa-3x d-block mb-3"></i>
-                                {% trans "Aucun résultat pour ces filtres" %}
-                            </td>
-                        </tr>
+                        <tr id="noResultsRow" style="display: none;"><td colspan="7"></td></tr>
                     </tbody>
                 </table>
             </div>
@@ -591,134 +588,90 @@
                 </ul>
             </nav>
             {% endif %}
+            </div><!-- /#stocksResults -->
         </div>
     </div>
 </div>
 
 <script>
-// Variables globales
-let currentStatusFilter = 'all';
-
-// Initialisation au chargement
-document.addEventListener('DOMContentLoaded', initStocksFilters);
+// Recherche et filtres appliqués CÔTÉ SERVEUR (toutes les lignes, pas seulement la page affichée).
+// `var` : le script est ré-exécuté à chaque affichage de la page.
+var currentStatusFilter = 'all';
+var stocksReloadTimer = null;
+var stocksReloadSeq = 0;
 
 function initStocksFilters() {
-    updateStatusCounts();
-    filterStocksTable();
+    var actif = document.querySelector('.filter-badge.active');
+    currentStatusFilter = (actif && actif.dataset.status) || 'all';
+}
+initStocksFilters();
+
+// Paramètres de la liste à partir des filtres affichés
+function stocksParams(page) {
+    var params = new URLSearchParams();
+    var q = (document.getElementById('searchStock') || {}).value || '';
+    var entrepot = (document.getElementById('filterEntrepot') || {}).value || '';
+    var type = (document.getElementById('filterTypeEntrepot') || {}).value || '';
+    var hideEmpty = (document.getElementById('hideEmpty') || {}).checked;
+    var client = document.querySelector('#clientOptions .custom-select-option.selected');
+    if (q.trim()) params.set('q', q.trim());
+    if (entrepot) params.set('entrepot', entrepot);
+    if (type) params.set('type', type);
+    if (hideEmpty) params.set('hide_empty', 'on');
+    if (currentStatusFilter && currentStatusFilter !== 'all') params.set('statut', currentStatusFilter);
+    if (client && client.getAttribute('data-value')) params.set('client', client.getAttribute('data-value'));
+    if (page && page > 1) params.set('page', page);
+    return params;
 }
 
-// Mettre à jour les compteurs de statut
-function updateStatusCounts() {
-    const rows = document.querySelectorAll('.stock-row');
-    const counts = { all: 0, ok: 0, alert: 0, critical: 0, rupture: 0 };
+function scheduleStocksReload() {
+    clearTimeout(stocksReloadTimer);
+    stocksReloadTimer = setTimeout(function() { reloadStocks(1); }, 250);
+}
 
-    rows.forEach(row => {
-        const status = row.dataset.status;
-        counts.all++;
-        if (counts[status] !== undefined) {
-            counts[status]++;
-        }
-    });
-
-    document.getElementById('count-all').textContent = counts.all;
-    document.getElementById('count-ok').textContent = counts.ok;
-    document.getElementById('count-alert').textContent = counts.alert;
-    document.getElementById('count-critical').textContent = counts.critical;
-    document.getElementById('count-rupture').textContent = counts.rupture;
+// Recharge uniquement les résultats (tableau, pagination, compteurs) : les champs de filtre restent tels quels
+function reloadStocks(page) {
+    clearTimeout(stocksReloadTimer);
+    var seq = ++stocksReloadSeq;
+    var url = '/page/stocks_list/?' + stocksParams(page).toString();
+    fetch(url, { credentials: 'same-origin' })
+        .then(function(res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.text();
+        })
+        .then(function(html) {
+            if (seq !== stocksReloadSeq) return;   // une réponse plus récente arrive
+            var doc = new DOMParser().parseFromString(html, 'text/html');
+            var neuf = doc.getElementById('stocksResults');
+            var actuel = document.getElementById('stocksResults');
+            if (!neuf || !actuel) return;
+            actuel.innerHTML = neuf.innerHTML;
+            ['all', 'ok', 'alert', 'critical', 'rupture'].forEach(function(s) {
+                var a = doc.getElementById('count-' + s), b = document.getElementById('count-' + s);
+                if (a && b) b.textContent = a.textContent;
+            });
+            var infoN = doc.getElementById('filterResultsInfo'), infoA = document.getElementById('filterResultsInfo');
+            if (infoN && infoA) infoA.innerHTML = infoN.innerHTML;
+        })
+        .catch(function(err) {
+            console.error('Erreur de chargement des stocks:', err);
+            var infoA = document.getElementById('filterResultsInfo');
+            if (infoA) infoA.innerHTML = '<span class="text-danger"><i class="fa fa-exclamation-triangle mr-1"></i>Impossible de charger les stocks. Vérifiez la connexion puis réessayez.</span>';
+        });
 }
 
 // Filtrer par statut
 function filterByStatus(status) {
     currentStatusFilter = status;
-
-    // Mettre à jour les badges actifs
-    document.querySelectorAll('.filter-badge').forEach(badge => {
-        badge.classList.remove('active');
-        if (badge.dataset.status === status) {
-            badge.classList.add('active');
-        }
+    document.querySelectorAll('.filter-badge').forEach(function(badge) {
+        badge.classList.toggle('active', badge.dataset.status === status);
     });
-
-    filterStocksTable();
+    reloadStocks(1);
 }
 
-// Fonction principale de filtrage
-function filterStocksTable() {
-    const searchValue = document.getElementById('searchStock')?.value.toLowerCase() || '';
-    const entrepotValue = document.getElementById('filterEntrepot')?.value.toLowerCase() || '';
-    const typeValue = document.getElementById('filterTypeEntrepot')?.value || '';
-    const hideEmpty = document.getElementById('hideEmpty')?.checked || false;
-
-    const rows = document.querySelectorAll('.stock-row');
-    let visibleCount = 0;
-    let totalCount = rows.length;
-    let totalValue = 0;
-
-    rows.forEach(row => {
-        const warehouse = row.dataset.warehouse || '';
-        const warehouseType = row.dataset.warehouseType || '';
-        const reference = row.dataset.reference || '';
-        const product = row.dataset.product || '';
-        const quantity = parseInt(row.dataset.quantity) || 0;
-        const status = row.dataset.status || '';
-
-        // Vérifier tous les filtres
-        const matchSearch = !searchValue ||
-            warehouse.includes(searchValue) ||
-            reference.includes(searchValue) ||
-            product.includes(searchValue);
-
-        const matchEntrepot = !entrepotValue || warehouse.includes(entrepotValue);
-        const matchType = !typeValue || warehouseType === typeValue;
-        const matchHideEmpty = !hideEmpty || quantity > 0;
-        const matchStatus = currentStatusFilter === 'all' || status === currentStatusFilter;
-
-        if (matchSearch && matchEntrepot && matchType && matchHideEmpty && matchStatus) {
-            row.style.display = '';
-            visibleCount++;
-
-            // Calculer la valeur totale visible
-            const valueCell = row.querySelector('td:nth-child(6) strong');
-            if (valueCell) {
-                const valueText = valueCell.textContent.replace(/[^\d.,]/g, '').replace(',', '.');
-                totalValue += parseFloat(valueText) || 0;
-            }
-        } else {
-            row.style.display = 'none';
-        }
-    });
-
-    // Afficher/masquer la ligne "Aucun résultat"
-    const noResultsRow = document.getElementById('noResultsRow');
-    const emptyRow = document.getElementById('emptyRow');
-
-    if (noResultsRow) {
-        noResultsRow.style.display = (visibleCount === 0 && totalCount > 0) ? '' : 'none';
-    }
-    if (emptyRow) {
-        emptyRow.style.display = (totalCount === 0) ? '' : 'none';
-    }
-
-    // Mettre à jour les infos
-    updateFilterResultsInfo(visibleCount, totalCount, totalValue);
-}
-
-// Mettre à jour les informations de résultat
-function updateFilterResultsInfo(visible, total, value) {
-    const infoEl = document.getElementById('filterResultsInfo');
-    if (infoEl) {
-        const formattedValue = new Intl.NumberFormat('fr-DZ', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2
-        }).format(value);
-
-        if (visible === total) {
-            infoEl.innerHTML = `<i class="fa fa-info-circle mr-1"></i> <strong>${total}</strong> ligne(s) • Valeur totale: <strong>${formattedValue} DA</strong>`;
-        } else {
-            infoEl.innerHTML = `<i class="fa fa-filter mr-1"></i> <strong>${visible}</strong> / ${total} ligne(s) affichée(s) • Valeur filtrée: <strong>${formattedValue} DA</strong>`;
-        }
-    }
-}
+// Compatibilité : anciens appels
+function filterStocksTable() { reloadStocks(1); }
+function applyFilters() { reloadStocks(1); }
 
 // Réinitialiser tous les filtres
 function resetStockFilters() {
@@ -726,47 +679,22 @@ function resetStockFilters() {
     document.getElementById('filterEntrepot').value = '';
     document.getElementById('filterTypeEntrepot').value = '';
     document.getElementById('hideEmpty').checked = false;
-
-    currentStatusFilter = 'all';
-    document.querySelectorAll('.filter-badge').forEach(badge => {
-        badge.classList.remove('active');
-        if (badge.dataset.status === 'all') {
-            badge.classList.add('active');
-        }
+    var trigger = document.querySelector('#entrepotTrigger .selected-text');
+    var tous = document.querySelector('#entrepotOptions .custom-select-option[data-value=""]');
+    if (trigger && tous) { trigger.textContent = tous.textContent.trim(); trigger.classList.add('placeholder'); }
+    document.querySelectorAll('#entrepotOptions .custom-select-option').forEach(function(opt) {
+        opt.classList.toggle('selected', opt.getAttribute('data-value') === '');
     });
-
-    filterStocksTable();
+    currentStatusFilter = 'all';
+    document.querySelectorAll('.filter-badge').forEach(function(badge) {
+        badge.classList.toggle('active', badge.dataset.status === 'all');
+    });
+    reloadStocks(1);
 }
 
-// Fonction legacy pour la pagination (si encore utilisée)
-function applyFilters() {
-    filterStocksTable();
-}
-
-// Fonction pour gérer la pagination
+// Pagination : garde la recherche et tous les filtres
 function loadStocksPage(page) {
-    const entrepot = document.getElementById('filterEntrepot')?.value || '';
-    const hideEmpty = document.getElementById('hideEmpty')?.checked || false;
-
-    let url = '/page/stocks_list/?page=' + page;
-    if (entrepot) url += '&entrepot=' + entrepot;
-    if (hideEmpty) url += '&hide_empty=on';
-
-    fetch(url)
-        .then(res => res.text())
-        .then(html => {
-            const mainContent = document.getElementById('main-content');
-            if (mainContent) {
-                mainContent.innerHTML = html;
-                initStocksFilters();
-            }
-        })
-        .catch(err => console.error('Erreur de chargement:', err));
-}
-
-// Initialiser si la page est déjà chargée
-if (document.readyState === 'complete' || document.readyState === 'interactive') {
-    setTimeout(initStocksFilters, 100);
+    reloadStocks(page);
 }
 
 // =============================================
@@ -1035,18 +963,19 @@ if (document.readyState === 'complete' || document.readyState === 'interactive')
     }
 
     function selectClientOption(option) {
-        var clientId = option.getAttribute('data-value');
-
-        // Recharger la page avec le paramètre client pour recalculer les prix
-        var url = new URL(window.location.href);
-        if (clientId) {
-            url.searchParams.set('client', clientId);
-        } else {
-            url.searchParams.delete('client');
-        }
-        // Rester sur la première page lors du changement de client
-        url.searchParams.delete('page');
-        window.location.href = url.toString();
+        // Avant : rechargement de toute la fenêtre (le paramètre était perdu dans le logiciel) ;
+        // maintenant on recharge les résultats avec le prix du client choisi.
+        var trigger = document.getElementById('clientTrigger');
+        var dropdown = document.getElementById('clientDropdown');
+        var value = option.getAttribute('data-value');
+        document.querySelectorAll('#clientOptions .custom-select-option').forEach(function(opt) {
+            opt.classList.toggle('selected', opt === option);
+        });
+        var txt = trigger && trigger.querySelector('.selected-text');
+        if (txt) { txt.textContent = option.textContent.trim(); txt.classList.toggle('placeholder', !value); }
+        if (dropdown) dropdown.classList.remove('open');
+        if (trigger) trigger.classList.remove('open');
+        reloadStocks(1);
     }
 
     // Initialize

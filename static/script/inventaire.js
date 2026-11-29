@@ -118,6 +118,9 @@
     $(document).off('click', '#btn_add_line').on('click', '#btn_add_line', function(e){ e.preventDefault(); addLine(); });
   }
 
-  function init(){ if(!$('#btn_create_session').length) return; bind(); loadProducts(); loadSessions(); }
+  // La page Inventaire actuelle (#view_sessions) gère elle-même création, comptage et validation
+  // (script de la page). Sans ce garde-fou, un clic sur « Créer » créait DEUX sessions (ce script
+  // + celui de la page) et le comptage pouvait partir dans la mauvaise session.
+  function init(){ if(!$('#btn_create_session').length || document.getElementById('view_sessions')) return; bind(); loadProducts(); loadSessions(); }
   $(init);
 })();

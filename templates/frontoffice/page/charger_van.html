@@ -909,6 +909,15 @@ function updateSummary() {
     document.getElementById('produitsData').value = data;
 }
 
+// Récapitulatif mis à jour pendant la saisie des quantités (tableau et liste à cocher).
+// Délégation sur le formulaire : il est recréé à chaque affichage de la page, pas de doublon.
+['input', 'change'].forEach(function(evt) {
+    document.getElementById('chargerVanForm').addEventListener(evt, function(e) {
+        const t = e.target;
+        if (t && t.matches && t.matches('.quantity-input, input[id^="qty-"]')) updateSummary();
+    });
+});
+
 // Validation et soumission AJAX
 document.getElementById('chargerVanForm').addEventListener('submit', function(e) {
     e.preventDefault();

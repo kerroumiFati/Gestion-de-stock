@@ -14,6 +14,7 @@ from .models import Produit, Categorie, Fournisseur, Client, Secteur, Currency, 
 from django.db import transaction
 from django.db.models import F, Q
 from .tenant import entreprise_de, filtrer
+from .stock_utils import appliquer_mouvement, message_erreur
 
 
 def _visibles(model, company):
@@ -32,6 +33,28 @@ def _trouver(model, company, **filtres):
     if obj is None:
         raise model.DoesNotExist
     return obj
+
+
+def _message_ligne(exc):
+    """Message lisible pour une ligne d'import refusée (jamais le texte technique de la base)."""
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.db import IntegrityError
+    if isinstance(exc, DjangoValidationError):
+        return message_erreur(exc)
+    if isinstance(exc, IntegrityError):
+        txt = str(exc).lower()
+        if 'code_barre' in txt:
+            return 'Ce code-barres est déjà utilisé par un autre produit : corrigez-le ou laissez-le vide.'
+        if 'reference' in txt:
+            return 'Cette référence est déjà utilisée : corrigez-la.'
+        if 'categorie' in txt:
+            return 'Catégorie manquante ou introuvable : indiquez une catégorie existante.'
+        if 'not null' in txt:
+            return 'Une valeur obligatoire est vide : complétez la ligne.'
+        return 'Doublon : un enregistrement identique existe déjà. Corrigez la ligne.'
+    if isinstance(exc, (ValueError, TypeError, ArithmeticError)):
+        return 'Valeur invalide dans la ligne : vérifiez les nombres et les dates.'
+    return 'Ligne non importée : vérifiez ses valeurs.'
 
 
 class CsrfExemptSessionAuthentication(SessionAuthentication):
@@ -196,6 +219,7 @@ class ImportExecuteView(APIView):
         updated = 0
         skipped = 0
         errors = []
+        depot = None   # dépôt qui reçoit la quantité importée (dépôt par défaut, créé si besoin)
 
         with transaction.atomic():
             for idx, row in df.iterrows():
@@ -237,17 +261,32 @@ class ImportExecuteView(APIView):
                         data['company'] = company
 
                     # Champs optionnels
-                    if row.get('code_barre'):
-                        data['code_barre'] = str(row['code_barre']).strip()
+                    # Code-barres : vide -> NULL (plusieurs produits sans code-barres possibles).
+                    # Excel lit souvent les codes numériques en float (1234567890123.0).
+                    cb = row.get('code_barre')
+                    if isinstance(cb, float) and cb.is_integer():
+                        cb = int(cb)
+                    cb = str(cb).strip() if cb not in (None, '') else ''
+                    if cb:
+                        data['code_barre'] = cb
 
                     if row.get('description'):
                         data['description'] = str(row['description']).strip()
 
-                    if row.get('quantite'):
+                    # Quantité : elle entre dans le stock du dépôt par défaut (mouvement de
+                    # stock), Produit.quantite étant le total des dépôts.
+                    qte_import = None
+                    if row.get('quantite') not in (None, ''):
                         try:
-                            data['quantite'] = int(float(row['quantite']))
-                        except:
-                            pass
+                            qte_import = int(float(row['quantite']))
+                        except (TypeError, ValueError):
+                            errors.append({'row': idx + 2, 'message': 'Quantité invalide « %s » : indiquez un nombre entier.' % row.get('quantite')})
+                            skipped += 1
+                            continue
+                        if qte_import < 0:
+                            errors.append({'row': idx + 2, 'message': 'Quantité négative : indiquez une quantité positive ou 0.'})
+                            skipped += 1
+                            continue
 
                     # Accepter stock_min OU seuil_alerte
                     if row.get('stock_min') or row.get('seuil_alerte'):
@@ -286,19 +325,38 @@ class ImportExecuteView(APIView):
                         except Fournisseur.DoesNotExist:
                             errors.append({'row': idx + 2, 'message': f'Fournisseur "{fournisseur_name}" introuvable'})
 
-                    # Créer ou mettre à jour le produit
-                    produit = _visibles(Produit, company).filter(reference=data['reference']).order_by(
-                        F('company').asc(nulls_last=True)).first()
-                    if produit is not None:
-                        for key, value in data.items():
-                            if key == 'company' and produit.company_id is None:
-                                continue   # ancien enregistrement partagé : il reste à toutes les entreprises
-                            setattr(produit, key, value)
-                        produit.save()
-                        is_created = False
-                    else:
-                        produit = Produit.objects.create(**data)
-                        is_created = True
+                    # Créer ou mettre à jour le produit. Savepoint par ligne : une ligne en
+                    # erreur n'annule pas les lignes déjà importées (et les compteurs
+                    # renvoyés correspondent à la base).
+                    with transaction.atomic():
+                        produit = _visibles(Produit, company).filter(reference=data['reference']).order_by(
+                            F('company').asc(nulls_last=True)).first()
+                        if produit is None and 'categorie' not in data:
+                            if not row.get('categorie'):
+                                errors.append({'row': idx + 2, 'message': 'Catégorie manquante : indiquez la catégorie du produit.'})
+                            skipped += 1
+                            continue
+                        if produit is not None:
+                            for key, value in data.items():
+                                if key == 'company' and produit.company_id is None:
+                                    continue   # ancien enregistrement partagé : il reste à toutes les entreprises
+                                setattr(produit, key, value)
+                            produit.save()
+                            is_created = False
+                        else:
+                            produit = Produit.objects.create(**data)
+                            is_created = True
+
+                        if qte_import is not None:
+                            # Total visé = quantité du fichier : l'écart entre dans le dépôt par défaut.
+                            delta = qte_import if is_created else qte_import - int(produit.quantite or 0)
+                            if delta:
+                                if depot is None:
+                                    from .models import SystemConfig
+                                    depot = SystemConfig.ensure_default_warehouse(company)
+                                appliquer_mouvement(produit, depot, delta, 'CORR',
+                                                    note='Import produits (quantité du fichier)',
+                                                    ref_id=f'import-{produit.pk}', user=user)
 
                     if is_created:
                         created += 1
@@ -306,7 +364,7 @@ class ImportExecuteView(APIView):
                         updated += 1
 
                 except Exception as e:
-                    errors.append({'row': idx + 2, 'message': str(e)})
+                    errors.append({'row': idx + 2, 'message': _message_ligne(e)})
                     skipped += 1
 
         return {
@@ -329,60 +387,62 @@ class ImportExecuteView(APIView):
         with transaction.atomic():
             for idx, row in df.iterrows():
                 try:
-                    # Vérifier les champs requis
-                    if not row.get('nom') or not str(row.get('nom')).strip():
-                        errors.append({'row': idx + 2, 'message': 'Nom manquant'})
-                        skipped += 1
-                        continue
+                    # Savepoint par ligne : une ligne en erreur n'annule pas les autres.
+                    with transaction.atomic():
+                        # Vérifier les champs requis
+                        if not row.get('nom') or not str(row.get('nom')).strip():
+                            errors.append({'row': idx + 2, 'message': 'Nom manquant'})
+                            skipped += 1
+                            continue
 
-                    # Préparer les données
-                    data = {
-                        'nom': str(row['nom']).strip(),
-                    }
+                        # Préparer les données
+                        data = {
+                            'nom': str(row['nom']).strip(),
+                        }
 
-                    # Assigner la company
-                    if company:
-                        data['company'] = company
+                        # Assigner la company
+                        if company:
+                            data['company'] = company
 
-                    # Champs optionnels
-                    if row.get('description'):
-                        data['description'] = str(row['description']).strip()
+                        # Champs optionnels
+                        if row.get('description'):
+                            data['description'] = str(row['description']).strip()
 
-                    if row.get('couleur'):
-                        data['couleur'] = str(row['couleur']).strip()
+                        if row.get('couleur'):
+                            data['couleur'] = str(row['couleur']).strip()
 
-                    if row.get('icone'):
-                        data['icone'] = str(row['icone']).strip()
+                        if row.get('icone'):
+                            data['icone'] = str(row['icone']).strip()
 
-                    # Gérer la catégorie parente
-                    if row.get('parent'):
-                        parent_name = str(row['parent']).strip()
+                        # Gérer la catégorie parente
+                        if row.get('parent'):
+                            parent_name = str(row['parent']).strip()
+                            try:
+                                parent = _trouver(Categorie, company, nom__iexact=parent_name)
+                                data['parent'] = parent
+                            except Categorie.DoesNotExist:
+                                errors.append({'row': idx + 2, 'message': f'Catégorie parente "{parent_name}" introuvable'})
+
+                        # Créer ou mettre à jour la catégorie
+                        # Chercher d'abord si existe (case insensitive)
                         try:
-                            parent = _trouver(Categorie, company, nom__iexact=parent_name)
-                            data['parent'] = parent
+                            categorie = _trouver(Categorie, company, nom__iexact=data['nom'])
+                            # Mettre à jour
+                            for key, value in data.items():
+                                if key == 'company' and categorie.company_id is None:
+                                    continue   # ancien enregistrement partagé : il reste à toutes les entreprises
+                                setattr(categorie, key, value)
+                            categorie.save()
+                            is_created = False
                         except Categorie.DoesNotExist:
-                            errors.append({'row': idx + 2, 'message': f'Catégorie parente "{parent_name}" introuvable'})
+                            # Créer
+                            categorie = Categorie.objects.create(**data)
+                            is_created = True
 
-                    # Créer ou mettre à jour la catégorie
-                    # Chercher d'abord si existe (case insensitive)
-                    try:
-                        categorie = _trouver(Categorie, company, nom__iexact=data['nom'])
-                        # Mettre à jour
-                        for key, value in data.items():
-                            if key == 'company' and categorie.company_id is None:
-                                continue   # ancien enregistrement partagé : il reste à toutes les entreprises
-                            setattr(categorie, key, value)
-                        categorie.save()
-                        is_created = False
-                    except Categorie.DoesNotExist:
-                        # Créer
-                        categorie = Categorie.objects.create(**data)
-                        is_created = True
-
-                    if is_created:
-                        created += 1
-                    else:
-                        updated += 1
+                        if is_created:
+                            created += 1
+                        else:
+                            updated += 1
 
                 except Exception as e:
                     errors.append({'row': idx + 2, 'message': str(e)})
@@ -408,62 +468,64 @@ class ImportExecuteView(APIView):
         with transaction.atomic():
             for idx, row in df.iterrows():
                 try:
-                    # Vérifier les champs requis
-                    if not row.get('libelle') or not str(row.get('libelle')).strip():
-                        errors.append({'row': idx + 2, 'message': 'Libellé manquant'})
-                        skipped += 1
-                        continue
+                    # Savepoint par ligne : une ligne en erreur n'annule pas les autres.
+                    with transaction.atomic():
+                        # Vérifier les champs requis
+                        if not row.get('libelle') or not str(row.get('libelle')).strip():
+                            errors.append({'row': idx + 2, 'message': 'Libellé manquant'})
+                            skipped += 1
+                            continue
 
-                    # Préparer les données
-                    data = {
-                        'libelle': str(row['libelle']).strip(),
-                    }
+                        # Préparer les données
+                        data = {
+                            'libelle': str(row['libelle']).strip(),
+                        }
 
-                    # Assigner la company
-                    if company:
-                        data['company'] = company
+                        # Assigner la company
+                        if company:
+                            data['company'] = company
 
-                    # Champs optionnels
-                    if row.get('telephone'):
-                        data['telephone'] = str(row['telephone']).strip()
+                        # Champs optionnels
+                        if row.get('telephone'):
+                            data['telephone'] = str(row['telephone']).strip()
 
-                    if row.get('email'):
-                        data['email'] = str(row['email']).strip()
+                        if row.get('email'):
+                            data['email'] = str(row['email']).strip()
 
-                    if row.get('adresse'):
-                        data['adresse'] = str(row['adresse']).strip()
+                        if row.get('adresse'):
+                            data['adresse'] = str(row['adresse']).strip()
 
-                    if row.get('nif'):
-                        data['nif'] = str(row['nif']).strip()
+                        if row.get('nif'):
+                            data['nif'] = str(row['nif']).strip()
 
-                    if row.get('nis'):
-                        data['nis'] = str(row['nis']).strip()
+                        if row.get('nis'):
+                            data['nis'] = str(row['nis']).strip()
 
-                    if row.get('ai'):
-                        data['ai'] = str(row['ai']).strip()
+                        if row.get('ai'):
+                            data['ai'] = str(row['ai']).strip()
 
-                    if row.get('rc'):
-                        data['rc'] = str(row['rc']).strip()
+                        if row.get('rc'):
+                            data['rc'] = str(row['rc']).strip()
 
-                    # Créer ou mettre à jour le fournisseur
-                    try:
-                        fournisseur = _trouver(Fournisseur, company, libelle__iexact=data['libelle'])
-                        # Mettre à jour
-                        for key, value in data.items():
-                            if key == 'company' and fournisseur.company_id is None:
-                                continue   # ancien enregistrement partagé : il reste à toutes les entreprises
-                            setattr(fournisseur, key, value)
-                        fournisseur.save()
-                        is_created = False
-                    except Fournisseur.DoesNotExist:
-                        # Créer
-                        fournisseur = Fournisseur.objects.create(**data)
-                        is_created = True
+                        # Créer ou mettre à jour le fournisseur
+                        try:
+                            fournisseur = _trouver(Fournisseur, company, libelle__iexact=data['libelle'])
+                            # Mettre à jour
+                            for key, value in data.items():
+                                if key == 'company' and fournisseur.company_id is None:
+                                    continue   # ancien enregistrement partagé : il reste à toutes les entreprises
+                                setattr(fournisseur, key, value)
+                            fournisseur.save()
+                            is_created = False
+                        except Fournisseur.DoesNotExist:
+                            # Créer
+                            fournisseur = Fournisseur.objects.create(**data)
+                            is_created = True
 
-                    if is_created:
-                        created += 1
-                    else:
-                        updated += 1
+                        if is_created:
+                            created += 1
+                        else:
+                            updated += 1
 
                 except Exception as e:
                     errors.append({'row': idx + 2, 'message': str(e)})
@@ -489,87 +551,89 @@ class ImportExecuteView(APIView):
         with transaction.atomic():
             for idx, row in df.iterrows():
                 try:
-                    # Vérifier les champs requis
-                    if not row.get('nom') or not str(row.get('nom')).strip():
-                        errors.append({'row': idx + 2, 'message': 'Nom manquant'})
-                        skipped += 1
-                        continue
+                    # Savepoint par ligne : une ligne en erreur n'annule pas les autres.
+                    with transaction.atomic():
+                        # Vérifier les champs requis
+                        if not row.get('nom') or not str(row.get('nom')).strip():
+                            errors.append({'row': idx + 2, 'message': 'Nom manquant'})
+                            skipped += 1
+                            continue
 
-                    # Préparer les données
-                    data = {
-                        'nom': str(row['nom']).strip(),
-                    }
+                        # Préparer les données
+                        data = {
+                            'nom': str(row['nom']).strip(),
+                        }
 
-                    # Assigner la company
-                    if company:
-                        data['company'] = company
+                        # Assigner la company
+                        if company:
+                            data['company'] = company
 
-                    # Champs optionnels
-                    if row.get('prenom'):
-                        data['prenom'] = str(row['prenom']).strip()
+                        # Champs optionnels
+                        if row.get('prenom'):
+                            data['prenom'] = str(row['prenom']).strip()
 
-                    if row.get('telephone'):
-                        data['telephone'] = str(row['telephone']).strip()
+                        if row.get('telephone'):
+                            data['telephone'] = str(row['telephone']).strip()
 
-                    if row.get('email'):
-                        data['email'] = str(row['email']).strip()
+                        if row.get('email'):
+                            data['email'] = str(row['email']).strip()
 
-                    if row.get('adresse'):
-                        data['adresse'] = str(row['adresse']).strip()
+                        if row.get('adresse'):
+                            data['adresse'] = str(row['adresse']).strip()
 
-                    if row.get('lat'):
+                        if row.get('lat'):
+                            try:
+                                data['lat'] = float(row['lat'])
+                            except:
+                                pass
+
+                        if row.get('lng'):
+                            try:
+                                data['lng'] = float(row['lng'])
+                            except:
+                                pass
+
+                        if row.get('nif'):
+                            data['nif'] = str(row['nif']).strip()
+
+                        if row.get('nis'):
+                            data['nis'] = str(row['nis']).strip()
+
+                        if row.get('ai'):
+                            data['ai'] = str(row['ai']).strip()
+
+                        if row.get('rc'):
+                            data['rc'] = str(row['rc']).strip()
+
+                        # Gérer le secteur
+                        if row.get('secteur'):
+                            secteur_name = str(row['secteur']).strip()
+                            try:
+                                secteur = _trouver(Secteur, company, nom__iexact=secteur_name)
+                                data['secteur'] = secteur
+                            except Secteur.DoesNotExist:
+                                errors.append({'row': idx + 2, 'message': f'Secteur "{secteur_name}" introuvable'})
+
+                        # Créer ou mettre à jour le client (basé sur nom + prénom pour unicité)
+                        prenom = data.get('prenom', '')
                         try:
-                            data['lat'] = float(row['lat'])
-                        except:
-                            pass
+                            client = _trouver(Client, company, nom__iexact=data['nom'], prenom__iexact=prenom)
+                            # Mettre à jour
+                            for key, value in data.items():
+                                if key == 'company' and client.company_id is None:
+                                    continue   # ancien enregistrement partagé : il reste à toutes les entreprises
+                                setattr(client, key, value)
+                            client.save()
+                            is_created = False
+                        except Client.DoesNotExist:
+                            # Créer
+                            client = Client.objects.create(**data)
+                            is_created = True
 
-                    if row.get('lng'):
-                        try:
-                            data['lng'] = float(row['lng'])
-                        except:
-                            pass
-
-                    if row.get('nif'):
-                        data['nif'] = str(row['nif']).strip()
-
-                    if row.get('nis'):
-                        data['nis'] = str(row['nis']).strip()
-
-                    if row.get('ai'):
-                        data['ai'] = str(row['ai']).strip()
-
-                    if row.get('rc'):
-                        data['rc'] = str(row['rc']).strip()
-
-                    # Gérer le secteur
-                    if row.get('secteur'):
-                        secteur_name = str(row['secteur']).strip()
-                        try:
-                            secteur = _trouver(Secteur, company, nom__iexact=secteur_name)
-                            data['secteur'] = secteur
-                        except Secteur.DoesNotExist:
-                            errors.append({'row': idx + 2, 'message': f'Secteur "{secteur_name}" introuvable'})
-
-                    # Créer ou mettre à jour le client (basé sur nom + prénom pour unicité)
-                    prenom = data.get('prenom', '')
-                    try:
-                        client = _trouver(Client, company, nom__iexact=data['nom'], prenom__iexact=prenom)
-                        # Mettre à jour
-                        for key, value in data.items():
-                            if key == 'company' and client.company_id is None:
-                                continue   # ancien enregistrement partagé : il reste à toutes les entreprises
-                            setattr(client, key, value)
-                        client.save()
-                        is_created = False
-                    except Client.DoesNotExist:
-                        # Créer
-                        client = Client.objects.create(**data)
-                        is_created = True
-
-                    if is_created:
-                        created += 1
-                    else:
-                        updated += 1
+                        if is_created:
+                            created += 1
+                        else:
+                            updated += 1
 
                 except Exception as e:
                     errors.append({'row': idx + 2, 'message': str(e)})
@@ -595,99 +659,101 @@ class ImportExecuteView(APIView):
         with transaction.atomic():
             for idx, row in df.iterrows():
                 try:
-                    # Vérifier les champs requis
-                    code_article = str(row.get('code_article', '')).strip() if row.get('code_article') else ''
-                    reference = str(row.get('reference', '')).strip() if row.get('reference') else ''
+                    # Savepoint par ligne : une ligne en erreur n'annule pas les autres.
+                    with transaction.atomic():
+                        # Vérifier les champs requis
+                        code_article = str(row.get('code_article', '')).strip() if row.get('code_article') else ''
+                        reference = str(row.get('reference', '')).strip() if row.get('reference') else ''
 
-                    if not code_article and not reference:
-                        errors.append({'row': idx + 2, 'message': 'Code article (code_barre) ou référence manquant'})
-                        skipped += 1
-                        continue
-
-                    if not row.get('prix'):
-                        errors.append({'row': idx + 2, 'message': 'Prix manquant'})
-                        skipped += 1
-                        continue
-
-                    try:
-                        prix = Decimal(str(row['prix']))
-                        if prix <= 0:
-                            raise ValueError('Le prix doit être positif')
-                    except (ValueError, Exception) as e:
-                        errors.append({'row': idx + 2, 'message': f'Prix invalide: {str(e)}'})
-                        skipped += 1
-                        continue
-
-                    # Chercher le produit par code_barre (code_article) ou référence
-                    produit = None
-                    if code_article:
-                        try:
-                            produit = _trouver(Produit, company, code_barre=code_article)
-                        except Produit.DoesNotExist:
-                            pass
-
-                    if not produit and reference:
-                        try:
-                            produit = _trouver(Produit, company, reference=reference)
-                        except Produit.DoesNotExist:
-                            pass
-
-                    if not produit:
-                        errors.append({'row': idx + 2, 'message': f'Produit "{code_article or reference}" introuvable'})
-                        skipped += 1
-                        continue
-
-                    # Chercher le code de prix (STANDARD, AID, RAMADAN, etc.)
-                    code_prix = None
-                    if row.get('code_prix'):
-                        code_prix_str = str(row['code_prix']).strip().upper()
-                        try:
-                            code_prix = _trouver(CodePrix, company, code__iexact=code_prix_str, is_active=True)
-                        except CodePrix.DoesNotExist:
-                            errors.append({'row': idx + 2, 'message': f'Code de prix "{code_prix_str}" introuvable. Utilisez STANDARD, AID, RAMADAN, etc.'})
-                            skipped += 1
-                            continue
-                    else:
-                        # Si pas de code prix spécifié, utiliser le code par défaut
-                        code_prix = CodePrix.get_default(company)
-                        if not code_prix:
-                            errors.append({'row': idx + 2, 'message': 'Aucun code de prix par défaut configuré'})
+                        if not code_article and not reference:
+                            errors.append({'row': idx + 2, 'message': 'Code article (code_barre) ou référence manquant'})
                             skipped += 1
                             continue
 
-                    # Chercher le type de prix (DETAIL, SUPERETTE, GROS, etc.)
-                    type_prix = None
-                    if row.get('type_prix'):
-                        type_prix_str = str(row['type_prix']).strip().upper()
+                        if not row.get('prix'):
+                            errors.append({'row': idx + 2, 'message': 'Prix manquant'})
+                            skipped += 1
+                            continue
+
                         try:
-                            type_prix = _trouver(TypePrix, company, code__iexact=type_prix_str, is_active=True)
-                        except TypePrix.DoesNotExist:
-                            errors.append({'row': idx + 2, 'message': f'Type de prix "{type_prix_str}" introuvable. Utilisez DETAIL, SUPERETTE, GROS, etc.'})
-                            skipped += 1
-                            continue
-                    else:
-                        # Si pas de type prix spécifié, utiliser le type par défaut
-                        type_prix = TypePrix.get_default(company)
-                        if not type_prix:
-                            errors.append({'row': idx + 2, 'message': 'Aucun type de prix par défaut configuré'})
+                            prix = Decimal(str(row['prix']))
+                            if prix <= 0:
+                                raise ValueError('Le prix doit être positif')
+                        except (ValueError, Exception) as e:
+                            errors.append({'row': idx + 2, 'message': f'Prix invalide: {str(e)}'})
                             skipped += 1
                             continue
 
-                    # Créer ou mettre à jour le prix du produit
-                    prix_produit, is_created = PrixProduit.objects.update_or_create(
-                        produit=produit,
-                        code_prix=code_prix,
-                        type_prix=type_prix,
-                        defaults={
-                            'prix': prix,
-                            'is_active': True
-                        }
-                    )
+                        # Chercher le produit par code_barre (code_article) ou référence
+                        produit = None
+                        if code_article:
+                            try:
+                                produit = _trouver(Produit, company, code_barre=code_article)
+                            except Produit.DoesNotExist:
+                                pass
 
-                    if is_created:
-                        created += 1
-                    else:
-                        updated += 1
+                        if not produit and reference:
+                            try:
+                                produit = _trouver(Produit, company, reference=reference)
+                            except Produit.DoesNotExist:
+                                pass
+
+                        if not produit:
+                            errors.append({'row': idx + 2, 'message': f'Produit "{code_article or reference}" introuvable'})
+                            skipped += 1
+                            continue
+
+                        # Chercher le code de prix (STANDARD, AID, RAMADAN, etc.)
+                        code_prix = None
+                        if row.get('code_prix'):
+                            code_prix_str = str(row['code_prix']).strip().upper()
+                            try:
+                                code_prix = _trouver(CodePrix, company, code__iexact=code_prix_str, is_active=True)
+                            except CodePrix.DoesNotExist:
+                                errors.append({'row': idx + 2, 'message': f'Code de prix "{code_prix_str}" introuvable. Utilisez STANDARD, AID, RAMADAN, etc.'})
+                                skipped += 1
+                                continue
+                        else:
+                            # Si pas de code prix spécifié, utiliser le code par défaut
+                            code_prix = CodePrix.get_default(company)
+                            if not code_prix:
+                                errors.append({'row': idx + 2, 'message': 'Aucun code de prix par défaut configuré'})
+                                skipped += 1
+                                continue
+
+                        # Chercher le type de prix (DETAIL, SUPERETTE, GROS, etc.)
+                        type_prix = None
+                        if row.get('type_prix'):
+                            type_prix_str = str(row['type_prix']).strip().upper()
+                            try:
+                                type_prix = _trouver(TypePrix, company, code__iexact=type_prix_str, is_active=True)
+                            except TypePrix.DoesNotExist:
+                                errors.append({'row': idx + 2, 'message': f'Type de prix "{type_prix_str}" introuvable. Utilisez DETAIL, SUPERETTE, GROS, etc.'})
+                                skipped += 1
+                                continue
+                        else:
+                            # Si pas de type prix spécifié, utiliser le type par défaut
+                            type_prix = TypePrix.get_default(company)
+                            if not type_prix:
+                                errors.append({'row': idx + 2, 'message': 'Aucun type de prix par défaut configuré'})
+                                skipped += 1
+                                continue
+
+                        # Créer ou mettre à jour le prix du produit
+                        prix_produit, is_created = PrixProduit.objects.update_or_create(
+                            produit=produit,
+                            code_prix=code_prix,
+                            type_prix=type_prix,
+                            defaults={
+                                'prix': prix,
+                                'is_active': True
+                            }
+                        )
+
+                        if is_created:
+                            created += 1
+                        else:
+                            updated += 1
 
                 except Exception as e:
                     errors.append({'row': idx + 2, 'message': str(e)})
@@ -713,84 +779,86 @@ class ImportExecuteView(APIView):
         with transaction.atomic():
             for idx, row in df.iterrows():
                 try:
-                    # Vérifier les champs requis
-                    client_id = str(row.get('client_id', '')).strip() if row.get('client_id') else ''
-                    nom = str(row.get('nom', '')).strip() if row.get('nom') else ''
-                    prenom = str(row.get('prenom', '')).strip() if row.get('prenom') else ''
-                    telephone = str(row.get('telephone', '')).strip() if row.get('telephone') else ''
+                    # Savepoint par ligne : une ligne en erreur n'annule pas les autres.
+                    with transaction.atomic():
+                        # Vérifier les champs requis
+                        client_id = str(row.get('client_id', '')).strip() if row.get('client_id') else ''
+                        nom = str(row.get('nom', '')).strip() if row.get('nom') else ''
+                        prenom = str(row.get('prenom', '')).strip() if row.get('prenom') else ''
+                        telephone = str(row.get('telephone', '')).strip() if row.get('telephone') else ''
 
-                    if not client_id and not nom:
-                        errors.append({'row': idx + 2, 'message': 'Client ID ou Nom manquant'})
-                        skipped += 1
-                        continue
-
-                    if not row.get('solde') and row.get('solde') != 0:
-                        errors.append({'row': idx + 2, 'message': 'Solde manquant'})
-                        skipped += 1
-                        continue
-
-                    try:
-                        solde = Decimal(str(row['solde']))
-                    except (ValueError, Exception) as e:
-                        errors.append({'row': idx + 2, 'message': f'Solde invalide: {str(e)}'})
-                        skipped += 1
-                        continue
-
-                    # Chercher le client par ID ou par nom/prénom
-                    client = None
-                    if client_id:
-                        try:
-                            client = _trouver(Client, company, id=int(client_id))
-                        except (Client.DoesNotExist, ValueError):
-                            pass
-
-                    # Si pas trouvé par ID, chercher par nom et prénom
-                    if not client and nom:
-                        filters = {'nom__iexact': nom}
-                        if prenom:
-                            filters['prenom__iexact'] = prenom
-                        if company:
-                            filters['company'] = company
-
-                        try:
-                            # Chercher le client
-                            clients = Client.objects.filter(**filters)
-
-                            # Si téléphone fourni, filtrer davantage
-                            if telephone and clients.count() > 1:
-                                clients = clients.filter(telephone=telephone)
-
-                            if clients.count() == 1:
-                                client = clients.first()
-                            elif clients.count() > 1:
-                                errors.append({'row': idx + 2, 'message': f'Plusieurs clients trouvés pour "{nom} {prenom}". Utilisez client_id ou ajoutez le téléphone.'})
-                                skipped += 1
-                                continue
-                            else:
-                                errors.append({'row': idx + 2, 'message': f'Client "{nom} {prenom}" introuvable'})
-                                skipped += 1
-                                continue
-                        except Exception as e:
-                            errors.append({'row': idx + 2, 'message': f'Erreur lors de la recherche du client: {str(e)}'})
+                        if not client_id and not nom:
+                            errors.append({'row': idx + 2, 'message': 'Client ID ou Nom manquant'})
                             skipped += 1
                             continue
 
-                    if not client:
-                        errors.append({'row': idx + 2, 'message': f'Client "{client_id or nom}" introuvable'})
-                        skipped += 1
-                        continue
+                        if not row.get('solde') and row.get('solde') != 0:
+                            errors.append({'row': idx + 2, 'message': 'Solde manquant'})
+                            skipped += 1
+                            continue
 
-                    # Mettre à jour le solde du client
-                    # Le solde est ajouté au solde actuel
-                    if hasattr(client, 'solde'):
-                        client.solde = (client.solde or Decimal('0')) + solde
-                    else:
-                        # Si le champ solde n'existe pas, on peut l'ajouter via un attribut personnalisé
-                        # Pour l'instant, on le stocke juste
-                        client.solde = solde
+                        try:
+                            solde = Decimal(str(row['solde']))
+                        except (ValueError, Exception) as e:
+                            errors.append({'row': idx + 2, 'message': f'Solde invalide: {str(e)}'})
+                            skipped += 1
+                            continue
 
-                    client.save()
-                    updated += 1
+                        # Chercher le client par ID ou par nom/prénom
+                        client = None
+                        if client_id:
+                            try:
+                                client = _trouver(Client, company, id=int(client_id))
+                            except (Client.DoesNotExist, ValueError):
+                                pass
+
+                        # Si pas trouvé par ID, chercher par nom et prénom
+                        if not client and nom:
+                            filters = {'nom__iexact': nom}
+                            if prenom:
+                                filters['prenom__iexact'] = prenom
+                            if company:
+                                filters['company'] = company
+
+                            try:
+                                # Chercher le client
+                                clients = Client.objects.filter(**filters)
+
+                                # Si téléphone fourni, filtrer davantage
+                                if telephone and clients.count() > 1:
+                                    clients = clients.filter(telephone=telephone)
+
+                                if clients.count() == 1:
+                                    client = clients.first()
+                                elif clients.count() > 1:
+                                    errors.append({'row': idx + 2, 'message': f'Plusieurs clients trouvés pour "{nom} {prenom}". Utilisez client_id ou ajoutez le téléphone.'})
+                                    skipped += 1
+                                    continue
+                                else:
+                                    errors.append({'row': idx + 2, 'message': f'Client "{nom} {prenom}" introuvable'})
+                                    skipped += 1
+                                    continue
+                            except Exception as e:
+                                errors.append({'row': idx + 2, 'message': f'Erreur lors de la recherche du client: {str(e)}'})
+                                skipped += 1
+                                continue
+
+                        if not client:
+                            errors.append({'row': idx + 2, 'message': f'Client "{client_id or nom}" introuvable'})
+                            skipped += 1
+                            continue
+
+                        # Mettre à jour le solde du client
+                        # Le solde est ajouté au solde actuel
+                        if hasattr(client, 'solde'):
+                            client.solde = (client.solde or Decimal('0')) + solde
+                        else:
+                            # Si le champ solde n'existe pas, on peut l'ajouter via un attribut personnalisé
+                            # Pour l'instant, on le stocke juste
+                            client.solde = solde
+
+                        client.save()
+                        updated += 1
 
                 except Exception as e:
                     errors.append({'row': idx + 2, 'message': str(e)})

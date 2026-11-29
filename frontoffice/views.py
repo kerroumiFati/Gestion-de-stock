@@ -1,4 +1,4 @@
-from django.shortcuts import render, redirect
+from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout
 from django.http import HttpResponse, HttpResponseRedirect
 from django.views.generic import TemplateView
@@ -124,9 +124,30 @@ class LogoutView(TemplateView):
 def staff_required(view):
     return user_passes_test(lambda u: u.is_authenticated and u.is_staff)(view)
 
+def _users_visibles(request):
+    """Utilisateurs que l'administrateur connecté peut voir / modifier.
+
+    - superutilisateur : tous ;
+    - administrateur rattaché à une entreprise : les utilisateurs de son entreprise
+      (et lui-même) ;
+    - administrateur sans entreprise (installation mono-société historique) : tous,
+      pour ne pas bloquer les administrateurs existants.
+    """
+    qs = User.objects.all()
+    me = request.user
+    if me.is_superuser:
+        return qs
+    profile = UserProfile.objects.filter(user=me).select_related('company').first()
+    company = profile.company if profile else None
+    if company is None:
+        return qs
+    from django.db.models import Q
+    return qs.filter(Q(profile__company=company) | Q(pk=me.pk)).distinct()
+
+
 @staff_required
 def users_list(request):
-    users = User.objects.all().order_by('username')
+    users = _users_visibles(request).order_by('username')
     return render(request, 'frontoffice/users_list.html', {'users': users})
 
 @staff_required
@@ -160,7 +181,7 @@ def user_create(request):
 
 @staff_required
 def user_edit(request, user_id):
-    user = User.objects.get(pk=user_id)
+    user = get_object_or_404(_users_visibles(request), pk=user_id)
     if request.method == 'POST':
         form = UserAdminForm(request.POST, instance=user)
         if form.is_valid():
@@ -189,7 +210,7 @@ def user_edit(request, user_id):
 
 @staff_required
 def user_delete(request, user_id):
-    user = User.objects.get(pk=user_id)
+    user = get_object_or_404(_users_visibles(request), pk=user_id)
     if request.method == 'POST':
         username = user.username
         user.delete()
@@ -200,7 +221,7 @@ def user_delete(request, user_id):
 
 @staff_required
 def user_reset_password_confirm(request, user_id):
-    user = User.objects.get(pk=user_id)
+    user = get_object_or_404(_users_visibles(request), pk=user_id)
     if request.method == 'POST':
         import secrets, string
         provided_pwd = (request.POST.get('password') or '').strip()
@@ -429,26 +450,79 @@ def _filtre_entreprise(request, queryset, champ='company'):
     return filtrer(queryset, request, champ)
 
 
+STOCKS_LIST_STATUTS = ('ok', 'alert', 'critical', 'rupture')
+
+
+def _q_statut_stock(statut):
+    """Même règle que les badges du tableau : rupture (<= 0), critique (<= seuil critique),
+    alerte (<= seuil d'alerte), sinon OK."""
+    from django.db.models import F, Q
+    rupture = Q(quantity__lte=0)
+    critique = Q(quantity__lte=F('produit__seuil_critique'))
+    alerte = Q(quantity__lte=F('produit__seuil_alerte'))
+    if statut == 'rupture':
+        return rupture
+    if statut == 'critical':
+        return ~rupture & critique
+    if statut == 'alert':
+        return ~rupture & ~critique & alerte
+    return ~rupture & ~critique & ~alerte
+
+
 def stocks_list(request):
-    """Liste des stocks par entrepôt"""
-    entrepot_id = request.GET.get('entrepot')
-    client_id = request.GET.get('client')
+    """Liste des stocks par entrepôt.
+    Recherche et filtres appliqués CÔTÉ SERVEUR (avant : seulement sur la page affichée de 50 lignes) :
+    q (référence, désignation, code-barres, code entrepôt), entrepot (id ; un code est aussi accepté),
+    type (van / entrepot), statut (ok / alert / critical / rupture), hide_empty, client (prix), page.
+    Une valeur inconnue ou invalide est ignorée (jamais d'erreur 500)."""
+    from django.db.models import Count, Q
+    client_id = (request.GET.get('client') or '').strip()
+    recherche = (request.GET.get('q') or '').strip()
+    type_entrepot = (request.GET.get('type') or '').strip().lower()
+    statut = (request.GET.get('statut') or '').strip().lower()
 
     # Seulement les entrepôts / clients de l'entreprise de l'utilisateur
     entrepots = _filtre_entreprise(request, Warehouse.objects.all()).order_by('code')
     clients = _filtre_entreprise(request, Client.objects.all()).order_by('nom', 'prenom')
 
+    # Entrepôt : id attendu ; un code (ancien lien, ex. « VAN-03 ») est aussi accepté
+    entrepot_brut = (request.GET.get('entrepot') or '').strip()
+    entrepot_sel = None
+    if entrepot_brut:
+        if entrepot_brut.isdigit():
+            entrepot_sel = entrepots.filter(pk=int(entrepot_brut)).first()
+        else:
+            entrepot_sel = entrepots.filter(code__iexact=entrepot_brut).first()
+    entrepot_id = str(entrepot_sel.pk) if entrepot_sel else ''
+
     # Produits supprimés (désactivés) exclus de la liste des stocks
     stocks = ProductStock.objects.select_related('produit', 'warehouse').prefetch_related('produit__conditionnements').filter(produit__is_active=True)
     stocks = _filtre_entreprise(request, stocks, 'warehouse__company')
 
-    if entrepot_id:
-        stocks = stocks.filter(warehouse_id=entrepot_id)
+    if entrepot_sel:
+        stocks = stocks.filter(warehouse=entrepot_sel)
+    if recherche:
+        stocks = stocks.filter(Q(produit__reference__icontains=recherche) | Q(produit__designation__icontains=recherche)
+                               | Q(produit__code_barre__icontains=recherche) | Q(warehouse__code__icontains=recherche)
+                               | Q(warehouse__name__icontains=recherche))
+    if type_entrepot == 'van':
+        stocks = stocks.filter(warehouse__code__icontains='VAN')
+    elif type_entrepot == 'entrepot':
+        stocks = stocks.exclude(warehouse__code__icontains='VAN')
+    else:
+        type_entrepot = ''
 
     # Filtrer les stocks vides si demandé
     hide_empty = request.GET.get('hide_empty')
     if hide_empty:
         stocks = stocks.filter(quantity__gt=0)
+
+    # Compteurs par statut (sur TOUTES les lignes filtrées, pas seulement la page)
+    compteurs = stocks.aggregate(all=Count('id'), **{s: Count('id', filter=_q_statut_stock(s)) for s in STOCKS_LIST_STATUTS})
+    if statut in STOCKS_LIST_STATUTS:
+        stocks = stocks.filter(_q_statut_stock(statut))
+    else:
+        statut = ''
 
     stocks = stocks.order_by('warehouse__code', 'produit__reference')
 
@@ -469,7 +543,7 @@ def stocks_list(request):
             client_selectionne = clients.select_related('type_prix').get(id=client_id)
             type_prix_client = client_selectionne.type_prix
         except (Client.DoesNotExist, ValueError):
-            pass
+            client_id = ''
 
     # Fallback vers TypePrix par défaut si pas de client ou client sans type_prix
     if not type_prix_client:
@@ -511,6 +585,10 @@ def stocks_list(request):
         'client_selectionne': client_selectionne,
         'type_prix_utilise': type_prix_client,
         'hide_empty': hide_empty,
+        'recherche': recherche,
+        'type_entrepot': type_entrepot,
+        'statut': statut,
+        'compteurs': compteurs,
         'title': 'Stocks par Entrepôt',
         'currency': get_default_currency()
     }
@@ -538,16 +616,22 @@ def transferts_list(request):
         'valideur'
     ).prefetch_related('lignes__produit').filter(entrepot_source_id__in=visibles_ids)
 
-    # Filtres
-    statut = request.GET.get('statut')
+    # Filtres (une valeur invalide est ignorée : jamais d'erreur 500)
+    statut = (request.GET.get('statut') or '').strip()
+    if statut not in dict(TransfertStock.STATUT_CHOICES):
+        statut = ''
     if statut:
         transferts = transferts.filter(statut=statut)
 
-    source_id = request.GET.get('source')
+    source_id = (request.GET.get('source') or '').strip()
+    if not source_id.isdigit():
+        source_id = ''
     if source_id:
         transferts = transferts.filter(entrepot_source_id=source_id)
 
-    dest_id = request.GET.get('destination')
+    dest_id = (request.GET.get('destination') or '').strip()
+    if not dest_id.isdigit():
+        dest_id = ''
     if dest_id:
         transferts = transferts.filter(entrepot_destination_id=dest_id)
 
@@ -555,7 +639,7 @@ def transferts_list(request):
     for t in transferts:
         lignes = list(t.lignes.all())
         elements.append({
-            'id': f't{t.id}', 'numero': t.numero, 'date': t.date_creation, 'origine': 'Bon de transfert',
+            'id': f't{t.id}', 'pk': t.id, 'numero': t.numero, 'date': t.date_creation, 'origine': 'Bon de transfert',
             'source_code': t.entrepot_source.code, 'dest_code': t.entrepot_destination.code,
             'nb_lignes': len(lignes), 'nb_produits': sum(l.quantite for l in lignes),
             'demandeur': t.demandeur.username if t.demandeur else '', 'statut': t.statut,
@@ -625,6 +709,91 @@ def transferts_list(request):
 
 
 @login_required
+class _ChargementRefuse(Exception):
+    """Chargement de van refusé : message destiné à l'utilisateur (ce qu'il doit corriger)."""
+
+
+def _charger_van_atomique(request, company, van_id, source_id, produits_text):
+    """Crée ET valide le transfert de chargement en une seule transaction.
+    Avant : le transfert était créé, puis la validation échouait (stock insuffisant...) et un
+    bon « Brouillon » restait en base sans écran pour le supprimer. Maintenant, sur refus,
+    rien n'est enregistré et le message dit quoi corriger."""
+    from django.core.exceptions import ValidationError
+    from django.db import transaction
+    from API.stock_utils import message_erreur, stock_depot
+
+    entrepots = _filtre_entreprise(request, Warehouse.objects.filter(is_active=True))
+    van = entrepots.filter(pk=van_id).first() if str(van_id).isdigit() else None
+    source = entrepots.filter(pk=source_id).first() if str(source_id).isdigit() else None
+    if van is None or source is None:
+        return {'success': False, 'message': "Van ou dépôt de départ introuvable : choisissez-les à nouveau dans les listes."}
+    if van.pk == source.pk:
+        return {'success': False, 'message': "Le dépôt de départ et le van doivent être différents."}
+
+    produits_qs = _filtre_entreprise(request, Produit.objects.filter(is_active=True))
+    demandes = {}   # produit_id -> [produit, quantité totale]
+    erreurs = []
+    for num, line in enumerate(produits_text.strip().splitlines(), start=1):
+        if not line.strip():
+            continue
+        morceaux = [m.strip() for m in line.split(',')]
+        if len(morceaux) != 2 or not morceaux[0]:
+            erreurs.append(f"ligne {num} « {line.strip()} » : format attendu « référence,quantité »")
+            continue
+        ref, qte = morceaux
+        produit = produits_qs.filter(reference__iexact=ref).first()
+        if produit is None:
+            erreurs.append(f"ligne {num} : produit « {ref} » introuvable (vérifiez la référence)")
+            continue
+        try:
+            q = int(qte)
+        except ValueError:
+            q = 0
+        if q <= 0:
+            erreurs.append(f"ligne {num} : quantité « {qte} » invalide pour {produit.designation} (nombre entier supérieur à 0)")
+            continue
+        demandes.setdefault(produit.pk, [produit, 0])[1] += q
+    if erreurs:
+        return {'success': False, 'message': "Chargement non enregistré. Corrigez : " + " ; ".join(erreurs) + "."}
+    if not demandes:
+        return {'success': False, 'message': 'Veuillez ajouter au moins un produit'}
+
+    # Contrôle du stock du dépôt de départ AVANT toute écriture : un message par produit
+    manques = []
+    for produit, q in demandes.values():
+        dispo = stock_depot(produit, source)
+        if q > dispo:
+            manques.append(f"Stock insuffisant dans {source.name} pour {produit.designation} : "
+                           f"disponible {dispo}, demandé {q}")
+    if manques:
+        return {'success': False, 'message': " ; ".join(manques) + ". Pour corriger : réduisez la quantité à charger "
+                "(au plus le stock disponible), choisissez un autre dépôt de départ, ou réapprovisionnez "
+                "le dépôt (achat / transfert) puis recommencez. Rien n'a été enregistré."}
+
+    try:
+        with transaction.atomic():
+            transfert = TransfertStock.objects.create(
+                company=company,
+                entrepot_source=source,
+                entrepot_destination=van,
+                demandeur=request.user,
+                notes='Chargement van créé via interface rapide'
+            )
+            for produit, q in demandes.values():
+                LigneTransfertStock.objects.create(transfert=transfert, produit=produit, quantite=q)
+            transfert.valider(request.user)   # ValidationError -> tout est annulé (aucun brouillon)
+    except ValidationError as e:
+        return {'success': False, 'message': f"Chargement non enregistré : {message_erreur(e)}. "
+                "Corrigez les quantités ou le dépôt de départ puis recommencez."}
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('Chargement van impossible')
+        return {'success': False, 'message': "Le chargement n'a pas pu être enregistré (rien n'a été modifié). "
+                "Réessayez ; si le problème continue, contactez l'administrateur."}
+    return {'success': True, 'message': f'Transfert {transfert.numero} créé et validé avec succès!',
+            'transfert_numero': transfert.numero, 'lignes_count': len(demandes)}
+
+
 def charger_van(request):
     """Formulaire pour charger un van rapidement"""
     from django.http import JsonResponse
@@ -653,75 +822,14 @@ def charger_van(request):
             messages.error(request, error_msg)
             return redirect('charger_van')
 
-        try:
-            van = Warehouse.objects.get(id=van_id)
-            source = Warehouse.objects.get(id=source_id)
-
-            # Créer le transfert avec la company du middleware
-            transfert = TransfertStock.objects.create(
-                company=company,
-                entrepot_source=source,
-                entrepot_destination=van,
-                demandeur=request.user,
-                notes='Chargement van créé via interface rapide'
-            )
-
-            # Parser les produits
-            errors = []
-            lignes_count = 0
-            for line in produits_text.strip().split('\n'):
-                if not line.strip():
-                    continue
-
-                try:
-                    ref, qty = line.split(',')
-                    produit = Produit.objects.get(reference=ref.strip())
-                    LigneTransfertStock.objects.create(
-                        transfert=transfert,
-                        produit=produit,
-                        quantite=int(qty.strip())
-                    )
-                    lignes_count += 1
-                except Exception as e:
-                    errors.append(f"Ligne '{line}': {str(e)}")
-
-            if not errors:
-                # Valider automatiquement
-                try:
-                    transfert.valider(request.user)
-                    if is_ajax:
-                        return JsonResponse({
-                            'success': True,
-                            'message': f'Transfert {transfert.numero} créé et validé avec succès!',
-                            'transfert_numero': transfert.numero,
-                            'lignes_count': lignes_count
-                        })
-                    messages.success(request, f'Transfert {transfert.numero} créé et validé avec succès!')
-                    return redirect('transferts_list')
-                except Exception as e:
-                    if is_ajax:
-                        return JsonResponse({
-                            'success': False,
-                            'message': f'Transfert créé mais erreur de validation: {str(e)}'
-                        }, status=400)
-                    messages.error(request, f'Transfert créé mais erreur de validation: {str(e)}')
-                    return redirect('transferts_list')
-            else:
-                if is_ajax:
-                    return JsonResponse({
-                        'success': False,
-                        'message': 'Transfert créé avec des erreurs: ' + '; '.join(errors)
-                    }, status=400)
-                messages.warning(request, 'Transfert créé avec des erreurs: ' + '; '.join(errors))
-                return redirect('transferts_list')
-
-        except Exception as e:
-            if is_ajax:
-                return JsonResponse({
-                    'success': False,
-                    'message': f'Erreur: {str(e)}'
-                }, status=400)
-            messages.error(request, f'Erreur: {str(e)}')
+        resultat = _charger_van_atomique(request, company, van_id, source_id, produits_text)
+        if is_ajax:
+            return JsonResponse(resultat, status=200 if resultat['success'] else 400)
+        if resultat['success']:
+            messages.success(request, resultat['message'])
+            return redirect('transferts_list')
+        messages.error(request, resultat['message'])
+        return redirect('charger_van')
 
     # GET - afficher le formulaire
     # Filtrer par company si disponible (inclure aussi les entrepôts sans company)
@@ -751,6 +859,34 @@ def charger_van(request):
         'currency': get_default_currency()
     }
     return render(request, 'frontoffice/page/charger_van.html', context)
+
+
+def annuler_transfert(request, pk):
+    """Annule un bon de transfert resté en BROUILLON (aucun stock n'a bougé).
+    Un transfert validé n'est pas annulable ici : son stock a déjà été déplacé."""
+    from django.http import JsonResponse
+    from API.models import SystemConfig
+    from API.securite_encaissements import company_connectee
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'message': 'Action non autorisée.'}, status=405)
+    if request.user.is_superuser:
+        visibles = Warehouse.objects.all()
+    else:
+        visibles = SystemConfig.warehouses_of(company_connectee(request))
+    t = TransfertStock.objects.filter(pk=pk, entrepot_source__in=visibles).first()
+    if t is None:
+        return JsonResponse({'success': False, 'message': 'Transfert introuvable (déjà supprimé ?). Actualisez la liste.'}, status=404)
+    if t.statut != 'brouillon':
+        return JsonResponse({'success': False, 'message': f"Le transfert {t.numero} est « {t.get_statut_display()} » : "
+                             "seul un transfert en brouillon peut être annulé ici (le stock d'un transfert validé a déjà été déplacé)."},
+                            status=400)
+    motif = (request.POST.get('motif') or '').strip()[:500] or 'Brouillon annulé depuis la liste des transferts'
+    t.annuler(request.user, motif)
+    try:
+        log_event(request, 'transfert.annuler', target=t, metadata={'id': t.id, 'numero': t.numero})
+    except Exception:
+        pass
+    return JsonResponse({'success': True, 'message': f'Transfert {t.numero} annulé (aucun stock déplacé).'})
 
 
 @login_required
@@ -791,12 +927,13 @@ def stock_dashboard(request):
         # Si une date est sélectionnée, calculer le stock à cette date
         if selected_date_obj:
             stocks_data = []
+            # Mouvements DE CE VAN après la date choisie, par produit (une requête par van).
+            # Avant : les mouvements du produit dans TOUS les dépôts étaient soustraits.
+            apres_par_produit = dict(
+                StockMove.objects.filter(warehouse=van, date__date__gt=selected_date_obj)
+                .values('produit_id').annotate(total=Sum('delta')).values_list('produit_id', 'total'))
             for stock in stocks:
-                # Calculer les mouvements après la date sélectionnée pour reconstituer le stock
-                mouvements_apres = StockMove.objects.filter(
-                    produit=stock.produit,
-                    date__date__gt=selected_date_obj
-                ).aggregate(total=Sum('delta'))['total'] or 0
+                mouvements_apres = apres_par_produit.get(stock.produit_id) or 0
 
                 # Stock à la date = stock actuel - mouvements après cette date
                 qty_at_date = stock.quantity - mouvements_apres

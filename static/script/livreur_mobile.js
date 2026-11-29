@@ -207,7 +207,14 @@ async function lmLoadLivreurData() {
 
             console.log('[LIVREUR_MOBILE] Tournée verrouillée - Date:', currentTournee.date_tournee, 'Jour:', jourNom);
 
-            // Clients du planning de la semaine (secteurs + clients choisis) pour le jour de la tournée
+            // Les ARRÊTS de la tournée en cours (avec livré / échec). Le planning de la semaine
+            // ne sert que si la tournée n'a encore aucun arrêt.
+            const arretsTournee = await chargerArretsTournee(currentTournee.id);
+            if (arretsTournee.length > 0) {
+                displayTourneeVerrouilleeInfo(currentTournee, arretsTournee.length);
+                displayArretsTournee(arretsTournee);
+                return;
+            }
             const livreurId = currentTournee.livreur;
             const configs = await chargerClientsPlanning(livreurId, String(currentTournee.date_tournee).slice(0, 10));
 
@@ -433,6 +440,61 @@ async function lmTerminerTournee() {
 }
 
 // Afficher les clients pour une tournée en cours (avec actions)
+// Arrêts d'une tournée (API distribution : statut, client, livré / échec)
+async function chargerArretsTournee(tourneeId) {
+    const r = await fetch(`/API/distribution/arrets/?tournee=${tourneeId}`, { credentials: 'same-origin' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    allArrets = Array.isArray(data) ? data : (data.results || []);
+    return allArrets;
+}
+
+function lmEchapper(t) {
+    const m = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'};
+    return String(t == null ? '' : t).replace(/[&<>"']/g, c => m[c]);
+}
+
+function displayArretsTournee(arrets) {
+    const container = document.getElementById('arrets-container');
+    const searchContainer = document.getElementById('search-container');
+    if (searchContainer) searchContainer.style.display = 'block';
+    const libelles = { en_attente: 'À visiter', livre: 'Livré', echec: 'Échec' };
+    arrets = [...arrets].sort((a, b) => (a.ordre_passage || 0) - (b.ordre_passage || 0));
+    let html = `
+        <div style="background: linear-gradient(135deg, #ef4444, #dc2626); color: white; padding: 15px; border-radius: 10px; margin-bottom: 20px; text-align: center;">
+            <button onclick="lmTerminerTournee()" class="btn" style="background: white; color: #dc2626; padding: 10px 25px; font-weight: bold; border-radius: 8px;">
+                <i class="fas fa-flag-checkered"></i> Terminer la tournée
+            </button>
+        </div>`;
+    html += arrets.map((a, i) => {
+        const nom = `${a.client_nom || ''} ${a.client_prenom || ''}`.trim() || 'Client';
+        const adresse = a.client_adresse || '';
+        const tel = a.client_telephone || '';
+        return `
+        <div class="arret-card">
+            <div class="arret-header">
+                <span class="arret-number">Arrêt #${a.ordre_passage || (i + 1)}</span>
+                <span class="badge badge-${lmEchapper(a.statut)}">${libelles[a.statut] || lmEchapper(a.statut)}</span>
+            </div>
+            <div class="arret-body">
+                <div class="client-name">${lmEchapper(nom)}</div>
+                ${adresse ? `<div class="arret-detail"><i class="fas fa-map-marker-alt"></i><span>${lmEchapper(adresse)}</span></div>` : ''}
+                ${tel ? `<div class="arret-detail"><i class="fas fa-phone"></i><span>${lmEchapper(tel)}</span></div>` : ''}
+                ${a.statut === 'en_attente' ? `
+                    <div class="btn-group">
+                        ${adresse ? `<button class="btn btn-navigate" onclick="navigateToAddress('${encodeURIComponent(adresse)}')"><i class="fas fa-directions"></i> Naviguer</button>` : ''}
+                        <button class="btn btn-success" onclick="openLivraisonModal(${a.id})"><i class="fas fa-check"></i> Livré</button>
+                        <button class="btn btn-danger" onclick="openEchecModal(${a.id})"><i class="fas fa-times"></i> Échec</button>
+                    </div>` : ''}
+                ${a.statut === 'livre' ? `<div class="arret-detail" style="color:#10b981;font-weight:600;"><i class="fas fa-check-circle"></i><span>Livré${a.nom_receptionnaire ? ' — reçu par ' + lmEchapper(a.nom_receptionnaire) : ''}</span></div>` : ''}
+                ${a.statut === 'echec' ? `<div class="arret-detail" style="color:#ef4444;font-weight:600;"><i class="fas fa-exclamation-circle"></i><span>Échec : ${lmEchapper(a.motif_echec || 'non précisé')}</span></div>` : ''}
+            </div>
+        </div>`;
+    }).join('');
+    container.innerHTML = html;
+    updateProgress();
+}
+
 function displayClientsJourAvecActions(configs, tourneeId) {
     const container = document.getElementById('arrets-container');
     const searchContainer = document.getElementById('search-container');
@@ -530,10 +592,7 @@ function displayTourneeInfo(tournee) {
 
 async function loadArrets(tourneeId) {
     try {
-        const response = await fetch(`/API/arrets-livraison/?tournee=${tourneeId}`);
-        allArrets = await response.json();
-        displayArrets(allArrets);
-        updateProgress();
+        displayArretsTournee(await chargerArretsTournee(tourneeId));
     } catch (error) {
         console.error('Erreur chargement arrêts:', error);
     }
@@ -660,23 +719,22 @@ function lmSetupFormHandlers() {
         const signature = getSignatureData();
 
         try {
-            const response = await fetch(`/API/arrets-livraison/${arretId}/marquer_livre/`, {
+            const response = await fetch(`/API/distribution/arrets/${arretId}/livrer/`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'X-CSRFToken': getCookie('csrftoken')
                 },
                 body: JSON.stringify({
-                    nom_recepteur: nomRecepteur,
-                    commentaire: commentaire,
-                    signature_client: signature,
-                    heure_livraison_reelle: new Date().toTimeString().split(' ')[0]
+                    nom_receptionnaire: nomRecepteur,
+                    notes: commentaire,
+                    signature_base64: signature
                 })
             });
 
             if (response.ok) {
                 closeLivraisonModal();
-                await loadArrets(currentTournee.id);
+                await lmLoadLivreurData();
                 showNotification('Livraison confirmée avec succès', 'success');
             } else {
                 const error = await response.json();
@@ -697,21 +755,21 @@ function lmSetupFormHandlers() {
         const commentaire = document.getElementById('echec-commentaire').value;
 
         try {
-            const response = await fetch(`/API/arrets-livraison/${arretId}/marquer_echec/`, {
+            const response = await fetch(`/API/distribution/arrets/${arretId}/echec/`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'X-CSRFToken': getCookie('csrftoken')
                 },
                 body: JSON.stringify({
-                    raison_echec: raisonEchec,
-                    commentaire_echec: commentaire
+                    motif_echec: raisonEchec,
+                    notes_echec: commentaire
                 })
             });
 
             if (response.ok) {
                 closeEchecModal();
-                await loadArrets(currentTournee.id);
+                await lmLoadLivreurData();
                 showNotification('Échec enregistré', 'warning');
             } else {
                 const error = await response.json();

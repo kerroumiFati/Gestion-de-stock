@@ -45,10 +45,12 @@
 
   function toast(message, type){
     type = type || 'success';
-    const icon = type === 'success' ? 'fa-check-circle' : 'fa-exclamation-circle';
-    const $t = $(`<div class="cp-toast ${type}"><i class="fa ${icon}"></i><div>${esc(message)}</div></div>`);
+    const icon = type === 'success' ? 'fa-check-circle' : (type === 'action' ? 'fa-exclamation-triangle' : 'fa-exclamation-circle');
+    // 'action' : « À faire » — règle à respecter ou saisie à corriger (pas une panne)
+    const prefix = type === 'action' ? '<strong>À faire : </strong>' : '';
+    const $t = $(`<div class="cp-toast ${type}"><i class="fa ${icon}"></i><div>${prefix}${esc(message)}</div></div>`);
     $('#cpToasts').append($t);
-    setTimeout(() => $t.fadeOut(300, () => $t.remove()), type === 'success' ? 3500 : 6000);
+    setTimeout(() => $t.fadeOut(300, () => $t.remove()), type === 'success' ? 3500 : (type === 'action' ? 12000 : 6000));
   }
 
   // Le solde : négatif = le client doit de l'argent, positif = il a payé d'avance
@@ -348,7 +350,12 @@
       .fail(function(xhr){
         $('#deleteClientModal').modal('hide');
         const j = xhr.responseJSON;
-        toast((j && (j.detail || j.error)) || 'Ce client ne peut pas être supprimé, probablement parce qu\'il a déjà des ventes ou des commandes.', 'error');
+        if(xhr.status >= 400 && xhr.status < 500){
+          // Le serveur explique quoi faire (client avec ventes / commandes, droits…)
+          toast((j && (j.detail || j.error)) || 'Ce client ne peut pas être supprimé, car il a déjà des ventes ou des commandes.', 'action');
+        } else {
+          toast('Le client n\'a pas pu être supprimé (problème sur le serveur). Réessayez ; si cela continue, contactez le support' + (j && j.reference ? ' (référence ' + j.reference + ')' : '') + '.', 'error');
+        }
       })
       .always(() => { pendingDeleteId = null; });
   }
@@ -371,13 +378,15 @@
           $('#historique-content').html('<div class="alert alert-light text-center border"><i class="fa fa-info-circle"></i> Aucun paiement enregistré pour ce client.</div>');
           return;
         }
+        // Tous les paiements : ventes, commandes et paiements sur le compte
         $('#historique-content').html(`<div class="table-responsive"><table class="table table-hover">
-          <thead><tr><th>Date</th><th>Montant payé</th><th>Moyen</th><th>Situation après</th><th>Par</th><th>Note</th></tr></thead>
+          <thead><tr><th>Date</th><th>Montant payé</th><th>Moyen</th><th>Pour</th><th>Bon</th><th>Par</th><th>Note</th></tr></thead>
           <tbody>${list.map(p => `<tr>
-            <td><small>${esc(new Date(p.date_paiement).toLocaleString('fr-FR'))}</small></td>
+            <td><small>${esc(new Date(p.date_paiement).toLocaleString('fr-FR', { timeZone: 'Africa/Algiers' }))}</small></td>
             <td class="text-success"><strong>+ ${money(p.montant)}</strong></td>
             <td><span class="badge badge-info">${esc(p.mode_paiement_display || '')}</span></td>
-            <td>${balanceHtml(p.solde_apres)}</td>
+            <td><small>${esc(p.type_display || 'Paiement sur le compte')}</small>${p.solde_apres != null ? '<br>' + balanceHtml(p.solde_apres) : ''}</td>
+            <td><small>${esc(p.bon || '—')}</small></td>
             <td><small>${esc(p.enregistre_par || '—')}</small></td>
             <td><small>${esc(p.notes || '—')}</small></td>
           </tr>`).join('')}</tbody></table></div>`);

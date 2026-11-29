@@ -74,6 +74,7 @@ urlpatterns = [
     path('stock/entrepots/', login_required(views.entrepots_list), name='entrepots_list'),
     path('stock/stocks/', login_required(views.stocks_list), name='stocks_list'),
     path('stock/transferts/', login_required(views.transferts_list), name='transferts_list'),
+    path('stock/transferts/<int:pk>/annuler/', login_required(views.annuler_transfert), name='annuler_transfert'),
     path('stock/charger-van/', login_required(views.charger_van), name='charger_van'),
     path('stock/dashboard-vans/', login_required(views.stock_dashboard), name='stock_dashboard'),
 

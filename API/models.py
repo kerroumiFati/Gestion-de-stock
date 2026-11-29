@@ -418,7 +418,9 @@ class Produit(models.Model):
                                null=True, blank=True,
                                help_text="Entreprise propriétaire de ce produit")
     reference = models.CharField(max_length=50)
-    code_barre = models.CharField("Code-barres", max_length=64)
+    # Vide = NULL (pas '') : plusieurs produits sans code-barres ne se heurtent pas à
+    # l'unicité (company, code_barre). Le formulaire produit l'exige toujours (serializer).
+    code_barre = models.CharField("Code-barres", max_length=64, null=True, blank=True)
     designation = models.CharField(max_length=100)
     description = models.TextField(blank=True, help_text="Description détaillée du produit")
     
@@ -608,6 +610,10 @@ class Produit(models.Model):
 
     def save(self, *args, **kwargs):
         """Override save pour compresser l'image automatiquement"""
+        # Code-barres vide -> NULL (sinon deux produits sans code-barres violent
+        # l'unicité (company, code_barre)).
+        if self.code_barre is not None:
+            self.code_barre = str(self.code_barre).strip() or None
         # Ne compresser que les fichiers fraichement uploades (non encore ecrits sur le
         # disque). Sinon chaque save() recompressait et dupliquait l'image existante.
         if self.image and not getattr(self.image, '_committed', True):
@@ -1482,6 +1488,51 @@ class Vente(models.Model):
         """Calculer le reste à payer"""
         return self.total_ttc - self.get_montant_paye()
 
+    def promotions_epuisees(self, lignes=None):
+        """Promotions des lignes qui ne peuvent plus être utilisées (usage max / par client).
+        Les promotions déjà comptées pour cette vente ne sont pas re-contrôlées."""
+        lignes = list(lignes if lignes is not None else self.lignes.select_related('promotion'))
+        deja = set(PromotionUsage.objects.filter(vente=self).values_list('promotion_id', flat=True)) if self.pk else set()
+        vues, res = set(), []
+        for l in lignes:
+            promo = getattr(l, 'promotion', None)
+            if promo is None or promo.pk in vues or promo.pk in deja:
+                continue
+            vues.add(promo.pk)
+            if promo.usage_epuise(self.client_id):
+                res.append(promo)
+        return res
+
+    def enregistrer_usage_promotions(self):
+        """Vente finalisée : une utilisation comptée par promotion utilisée dans la vente
+        (Promotion.usage_actuel + PromotionUsage). Idempotent : une vente déjà comptée (renvoi,
+        nouvel enregistrement) ne l'est pas une deuxième fois. Retourne le nombre de promotions
+        comptées."""
+        if self.statut != 'completed' or not self.pk:
+            return 0
+        from django.db import transaction
+        economies = {}
+        for l in self.lignes.exclude(promotion__isnull=True):
+            eco = Decimal('0')
+            if l.prix_original is not None:
+                eco = (Decimal(str(l.prix_original)) - Decimal(str(l.prixU_snapshot or 0))) * int(l.quantite or 0)
+            elif l.remise_promo:
+                eco = Decimal(str(l.remise_promo))
+            if l.quantite_offerte and l.prix_original is not None:
+                eco += Decimal(str(l.prix_original)) * int(l.quantite_offerte)
+            economies[l.promotion_id] = economies.get(l.promotion_id, Decimal('0')) + max(eco, Decimal('0'))
+        n = 0
+        with transaction.atomic():
+            for pid, eco in economies.items():
+                promo = Promotion.objects.select_for_update().filter(pk=pid).first()
+                if promo is None or PromotionUsage.objects.filter(promotion=promo, vente=self).exists():
+                    continue
+                PromotionUsage.objects.create(promotion=promo, client_id=self.client_id, vente=self,
+                                              montant_economise=eco.quantize(Decimal('0.01')))
+                promo.incrementer_usage()
+                n += 1
+        return n
+
     def is_paye(self):
         """Vérifier si la vente est entièrement payée"""
         return self.get_reste_a_payer() <= 0
@@ -2001,8 +2052,12 @@ class TransfertStock(models.Model):
 
     def annuler(self, user, motif):
         """Annule le transfert"""
-        if self.statut == 'receptionne':
-            raise ValidationError("Impossible d'annuler un transfert déjà réceptionné")
+        # Seul un brouillon s'annule : un transfert validé a déjà déplacé le stock, l'annuler
+        # sans le remettre fausserait les deux entrepôts.
+        if self.statut != 'brouillon':
+            raise ValidationError(
+                "Seul un transfert en brouillon peut être annulé. Pour corriger : faites un "
+                "transfert inverse (de la destination vers la source).")
 
         self.statut = 'annule'
         self.motif_annulation = motif
@@ -2643,9 +2698,35 @@ class Promotion(models.Model):
         }
 
     def incrementer_usage(self):
-        """Incrémente le compteur d'utilisation"""
-        self.usage_actuel += 1
-        self.save(update_fields=['usage_actuel'])
+        """Incrémente le compteur d'utilisation (UPDATE atomique : pas de perte si deux
+        ventes sont finalisées en même temps)."""
+        Promotion.objects.filter(pk=self.pk).update(usage_actuel=models.F('usage_actuel') + 1)
+        self.refresh_from_db(fields=['usage_actuel'])
+
+    def utilisations_client(self, client):
+        """Nombre de ventes de ce client qui ont déjà utilisé la promotion."""
+        cid = getattr(client, 'pk', client)
+        if not cid:
+            return 0
+        return self.usages.filter(client_id=cid).count()
+
+    def usage_epuise(self, client=None):
+        """True si la promotion ne peut plus être utilisée : « Usage max » atteint, ou
+        « Usage par client » atteint pour ce client."""
+        if self.usage_maximum and self.usage_actuel >= self.usage_maximum:
+            return True
+        if client is not None and self.usage_par_client and self.utilisations_client(client) >= self.usage_par_client:
+            return True
+        return False
+
+    def message_usage_epuise(self, client=None):
+        if self.usage_maximum and self.usage_actuel >= self.usage_maximum:
+            return (f"La promotion « {self.nom or self.code} » a atteint son nombre maximum "
+                    f"d'utilisations ({self.usage_maximum}) : retirez-la du panier (ajoutez de nouveau "
+                    f"le produit pour reprendre le prix normal).")
+        return (f"Ce client a déjà utilisé la promotion « {self.nom or self.code} » le nombre de fois "
+                f"autorisé ({self.usage_par_client}) : retirez-la du panier (ajoutez de nouveau le "
+                f"produit pour reprendre le prix normal).")
 
 
 class PromotionUsage(models.Model):

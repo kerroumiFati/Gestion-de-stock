@@ -812,8 +812,15 @@ async function executeQuickMovement() {
         return;
     }
 
+    if (type === 'count') {
+        // Avant : un « comptage » envoyait un mouvement de 0 (aucun effet) en annonçant un succès.
+        // Le comptage doit comparer au stock DU DÉPÔT compté : il se fait dans une session d'inventaire.
+        showToast("Pour un comptage, ouvrez une session dans Inventaire : le stock théorique y est celui du dépôt compté. Ici, choisissez Entrée ou Sortie.", 'warning');
+        return;
+    }
+
     try {
-        const delta = type === 'entry' ? quantity : (type === 'exit' ? -quantity : 0);
+        const delta = type === 'entry' ? quantity : -quantity;
 
         const response = await fetch('/API/mouvements/', {
             method: 'POST',

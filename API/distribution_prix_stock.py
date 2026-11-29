@@ -126,7 +126,10 @@ class TarifsMobile:
                 # Aucune entreprise connue : seulement les promotions partagées (avant : celles de
                 # TOUTES les entreprises). tout_voir : superutilisateur sans entreprise.
                 promos = promos.filter(company__isnull=True)
-            self.promotions = list(promos.order_by('-priorite'))
+            # « Usage max » atteint : la promotion ne s'applique plus (le catalogue du van n'est
+            # pas propre à un client : l'usage par client est contrôlé à la vente sur le PC)
+            self.promotions = [p for p in promos.order_by('-priorite')
+                               if not (p.usage_maximum and p.usage_actuel >= p.usage_maximum)]
             if any(p.categorie_id for p in self.promotions):
                 self._parents = dict(Categorie.objects.values_list('id', 'parent_id'))
 

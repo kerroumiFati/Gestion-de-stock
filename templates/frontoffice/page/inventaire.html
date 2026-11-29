@@ -1,6 +1,6 @@
 {% load static %}
 {% load i18n %}
-<script src="{% static 'script/inventaire.js' %}" type="text/javascript"></script>
+<script src="{% static 'script/inventaire.js' %}?v=20261129" type="text/javascript"></script>
 
 <style>
 .session-card {
@@ -724,6 +724,9 @@ var activeSession = null;
 var sessionProducts = [];
 var displayMode = 'grid'; // 'grid' ou 'table'
 var allProducts = [];
+// Stock du dépôt inventorié {produit_id: quantité} : c'est LUI le stock théorique,
+// pas Produit.quantite (total de tous les dépôts, vans compris).
+var sessionWarehouseStock = null;
 // Etat de la saisie en masse : doit etre declare ici, AVANT initInventaire() qui l'utilise.
 var saisieMasse = { ouvert: false, lignes: [], modifs: {}, erreurs: {} };
 
@@ -1006,6 +1009,7 @@ async function openSession(sessionId, event) {
 
         activeSession = session;
         sessionProducts = session.lignes || [];
+        await loadSessionWarehouseStock(session);
 
         // Mettre à jour l'indicateur
         const indicator = document.getElementById('current_session_indicator');
@@ -1226,6 +1230,29 @@ async function createSession() {
         console.error('Erreur création session:', error);
         alert('Erreur: ' + error.message);
     }
+}
+
+// Stock du dépôt de la session (stock théorique proposé au comptage)
+async function loadSessionWarehouseStock(session) {
+    sessionWarehouseStock = null;
+    if (!session || !session.warehouse) return;
+    try {
+        const response = await fetch(`/API/stocks/?warehouse=${encodeURIComponent(session.warehouse)}`, { credentials: 'same-origin' });
+        if (!response.ok) return;
+        const data = await response.json();
+        const rows = Array.isArray(data) ? data : (data.results || []);
+        const map = {};
+        rows.forEach(r => { map[r.produit] = Number(r.quantity) || 0; });
+        sessionWarehouseStock = map;
+    } catch (error) {
+        console.error('Erreur chargement stock du dépôt:', error);
+    }
+}
+
+// Stock théorique d'un produit pour la session ouverte = stock du dépôt inventorié
+function stockTheorique(product) {
+    if (sessionWarehouseStock) return sessionWarehouseStock[product.id] || 0;
+    return product.quantite || 0;
 }
 
 // Charger tous les produits
@@ -1499,10 +1526,11 @@ function getFilteredProducts() {
     const status = document.getElementById('filter_status')?.value;
     if (status) {
         filtered = filtered.filter(p => {
-            if (status === 'rupture') return p.quantite === 0;
-            if (status === 'critique') return p.quantite > 0 && p.quantite <= (p.seuil_critique || 0);
-            if (status === 'alerte') return p.quantite > (p.seuil_critique || 0) && p.quantite <= (p.seuil_alerte || 0);
-            if (status === 'normal') return p.quantite > (p.seuil_alerte || 0);
+            const q = stockTheorique(p);
+            if (status === 'rupture') return q === 0;
+            if (status === 'critique') return q > 0 && q <= (p.seuil_critique || 0);
+            if (status === 'alerte') return q > (p.seuil_critique || 0) && q <= (p.seuil_alerte || 0);
+            if (status === 'normal') return q > (p.seuil_alerte || 0);
             return true;
         });
     }
@@ -1533,6 +1561,7 @@ function displayProductsGrid(products) {
         // Vérifier si déjà compté dans la session
         const lineInSession = sessionProducts.find(l => l.produit === product.id);
         const isCounted = lineInSession && lineInSession.counted_qty != null;
+        const theo = stockTheorique(product);
 
         const col = document.createElement('div');
         col.className = 'col-md-4 col-lg-3';
@@ -1547,7 +1576,7 @@ function displayProductsGrid(products) {
                 </div>
                 <div class="mb-2">
                     <small class="text-muted">Stock théorique:</small>
-                    <strong class="fs-5 ms-2">${product.quantite}</strong>
+                    <strong class="fs-5 ms-2">${theo}</strong>
                 </div>
                 ${product.code_barre ? `
                     <div class="text-muted small mb-2">
@@ -1560,8 +1589,8 @@ function displayProductsGrid(products) {
                         <strong class="ms-2">${lineInSession.counted_qty != null ? lineInSession.counted_qty : '-'}</strong>
                         ${lineInSession.counted_qty != null ? `
                             <br><small class="text-muted">Écart:</small>
-                            <strong class="ms-2 ${lineInSession.counted_qty - product.quantite >= 0 ? 'text-success' : 'text-danger'}">
-                                ${lineInSession.counted_qty - product.quantite > 0 ? '+' : ''}${lineInSession.counted_qty - product.quantite}
+                            <strong class="ms-2 ${lineInSession.counted_qty - theo >= 0 ? 'text-success' : 'text-danger'}">
+                                ${lineInSession.counted_qty - theo > 0 ? '+' : ''}${lineInSession.counted_qty - theo}
                             </strong>
                         ` : ''}
                     </div>
@@ -1600,15 +1629,16 @@ function displayProductsTable(products) {
         const lineInSession = sessionProducts.find(l => l.produit === product.id);
         const isCounted = lineInSession && lineInSession.counted_qty != null;
         const countedQty = lineInSession ? lineInSession.counted_qty : null;
-        const ecart = countedQty != null ? countedQty - product.quantite : null;
+        const theo = stockTheorique(product);
+        const ecart = countedQty != null ? countedQty - theo : null;
 
         // Déterminer le statut du stock
         let stockBadge = '';
-        if (product.quantite === 0) {
+        if (theo === 0) {
             stockBadge = '<span class="stock-badge badge-rupture">Rupture</span>';
-        } else if (product.quantite <= (product.seuil_critique || 0)) {
+        } else if (theo <= (product.seuil_critique || 0)) {
             stockBadge = '<span class="stock-badge badge-critique">Critique</span>';
-        } else if (product.quantite <= (product.seuil_alerte || 0)) {
+        } else if (theo <= (product.seuil_alerte || 0)) {
             stockBadge = '<span class="stock-badge badge-alerte">Alerte</span>';
         } else {
             stockBadge = '<span class="stock-badge badge-normal">Normal</span>';
@@ -1630,7 +1660,7 @@ function displayProductsTable(products) {
                 </div>
             </td>
             <td><span class="badge bg-light text-dark">${product.categorie_nom || 'N/A'}</span></td>
-            <td class="text-center"><strong>${product.quantite}</strong></td>
+            <td class="text-center"><strong>${theo}</strong></td>
             <td class="text-center">
                 ${countedQty != null ? `<strong class="text-primary">${countedQty}</strong>` : '<span class="text-muted">-</span>'}
             </td>
@@ -1664,7 +1694,9 @@ async function selectProductForCounting(productId) {
     if (!product) return;
 
     // Demander la quantité comptée
-    const counted = prompt(`Comptage de: ${product.designation}\n\nStock théorique: ${product.quantite}\n\nQuantité comptée:`, product.quantite);
+    const theo = stockTheorique(product);
+    const depot = activeSession.warehouse_name ? `\nDépôt inventorié : ${activeSession.warehouse_name}` : '';
+    const counted = prompt(`Comptage de: ${product.designation}${depot}\n\nStock théorique: ${theo}\n\nQuantité comptée:`, theo);
 
     if (counted === null) return; // Annulé
 

@@ -226,7 +226,9 @@
             headers: { 'X-CSRFToken': getCookie('csrftoken') },
             data: JSON.stringify({
                 produit_id: produitId,
-                quantite: quantite
+                quantite: quantite,
+                // « Usage par client » des promotions
+                client_id: parseInt($('#caisse_client').val() || '0', 10) || null
             }),
             dataType: 'json'
         });

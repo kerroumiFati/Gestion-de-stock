@@ -472,6 +472,24 @@ class ClientViewSet(TenantFilterMixin, viewsets.ModelViewSet):
         except Exception:
             pass
 
+    MSG_CLIENT_NON_SUPPRIMABLE = (
+        "Ce client a des ventes / commandes (ou des bons et factures) : il ne peut pas être "
+        "supprimé, car son historique doit être conservé. Pour corriger : gardez sa fiche ; "
+        "si vous ne travaillez plus avec lui, modifiez son nom (par exemple « ANCIEN - … ») "
+        "pour le repérer facilement."
+    )
+
+    def destroy(self, request, *args, **kwargs):
+        """Client avec des ventes / commandes (liens protégés) : 400 avec un message clair
+        au lieu d'une erreur 500 (ProtectedError)."""
+        from django.db.models import ProtectedError, RestrictedError
+        try:
+            with transaction.atomic():
+                return super().destroy(request, *args, **kwargs)
+        except (ProtectedError, RestrictedError):
+            return Response({'detail': self.MSG_CLIENT_NON_SUPPRIMABLE, 'code': 'client_avec_historique'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
     def perform_destroy(self, instance):
         mid = instance.id
         nom = instance.nom
@@ -765,22 +783,71 @@ class ClientViewSet(TenantFilterMixin, viewsets.ModelViewSet):
             print(f"[HISTORIQUE] Erreur get_object: {e}")
             raise
 
-        # Récupérer tous les paiements de solde du client
-        paiements = PaiementSolde.objects.filter(client=client).order_by('-date_paiement')
-        print(f"[HISTORIQUE] Nombre de paiements trouvés: {paiements.count()}")
+        # Tous les paiements du client : paiements de solde (compte), paiements des ventes du
+        # PC (PaiementVente), règlements des ventes du téléphone (EncaissementVente) et des
+        # commandes (EncaissementCommande). Un encaissement « sur le compte » (PaiementClient)
+        # est enregistré en parts sur ces documents : on liste les parts (pas de double compte).
+        from .distribution_models import EncaissementVente, EncaissementCommande
+        modes = {
+            'especes': 'Espèces', 'cash': 'Espèces', 'cheque': 'Chèque', 'check': 'Chèque',
+            'virement': 'Virement', 'transfer': 'Virement', 'carte': 'Carte bancaire',
+            'card': 'Carte bancaire', 'credit': 'Crédit', 'avoir': 'Avoir', 'other': 'Autre',
+        }
 
-        # Sérialiser les données
-        result = [{
-            'id': p.id,
-            'montant': float(p.montant),
-            'mode_paiement': p.mode_paiement,
-            'mode_paiement_display': p.get_mode_paiement_display(),
-            'date_paiement': p.date_paiement.isoformat(),
-            'solde_avant': float(p.solde_avant),
-            'solde_apres': float(p.solde_apres),
-            'notes': p.notes,
-            'enregistre_par': p.enregistre_par.username if p.enregistre_par else None,
-        } for p in paiements]
+        def _user(u):
+            return u.username if u else None
+
+        result = []
+        for p in PaiementSolde.objects.filter(client=client).select_related('enregistre_par'):
+            result.append({
+                'id': p.id, 'type': 'solde', 'type_display': 'Paiement sur le compte',
+                'montant': float(p.montant),
+                'mode_paiement': p.mode_paiement,
+                'mode_paiement_display': p.get_mode_paiement_display(),
+                'date_paiement': p.date_paiement.isoformat(),
+                'bon': None,
+                'solde_avant': float(p.solde_avant),
+                'solde_apres': float(p.solde_apres),
+                'notes': p.notes,
+                'enregistre_par': _user(p.enregistre_par),
+            })
+        for p in PaiementVente.objects.filter(vente__client=client).select_related('vente', 'created_by'):
+            result.append({
+                'id': p.id, 'type': 'vente', 'type_display': 'Paiement de vente',
+                'montant': float(p.montant),
+                'mode_paiement': p.moyen_paiement,
+                'mode_paiement_display': p.get_moyen_paiement_display(),
+                'date_paiement': p.date_paiement.isoformat(),
+                'bon': p.vente.numero,
+                'solde_avant': None, 'solde_apres': None,
+                'notes': p.notes or p.reference or '',
+                'enregistre_par': _user(p.created_by),
+            })
+        for p in EncaissementVente.objects.filter(vente__client=client).select_related('vente', 'enregistre_par'):
+            result.append({
+                'id': p.id, 'type': 'vente_mobile', 'type_display': 'Règlement de vente (tournée)',
+                'montant': float(p.montant),
+                'mode_paiement': p.type_paiement,
+                'mode_paiement_display': modes.get(p.type_paiement, p.type_paiement or ''),
+                'date_paiement': p.date_paiement.isoformat(),
+                'bon': p.vente.numero_vente,
+                'solde_avant': None, 'solde_apres': None,
+                'notes': '',
+                'enregistre_par': _user(p.enregistre_par),
+            })
+        for p in EncaissementCommande.objects.filter(commande__client=client).select_related('commande', 'enregistre_par'):
+            result.append({
+                'id': p.id, 'type': 'commande', 'type_display': 'Paiement de commande',
+                'montant': float(p.montant),
+                'mode_paiement': p.type_paiement,
+                'mode_paiement_display': p.get_type_paiement_display(),
+                'date_paiement': p.date_paiement.isoformat(),
+                'bon': p.commande.reference,
+                'solde_avant': None, 'solde_apres': None,
+                'notes': '',
+                'enregistre_par': _user(p.enregistre_par),
+            })
+        result.sort(key=lambda r: r['date_paiement'], reverse=True)
 
         return Response({
             'client_id': client.id,
@@ -1627,13 +1694,24 @@ class FactureViewSet(TenantFilterMixin, viewsets.ModelViewSet):
                 statut='draft'
             )
 
+            # Remise globale de la vente d'origine (Vente.remise_percent) : la facture doit
+            # reprendre les montants NETS, comme Vente.recompute_totals() (les promotions
+            # sont déjà comprises dans le prix des lignes du BL).
+            from decimal import Decimal, ROUND_HALF_UP
+            vente_origine = Vente.objects.filter(bon_livraison=bl).order_by('id').first()
+            remise_pct = Decimal(str(getattr(vente_origine, 'remise_percent', 0) or 0))
+            coef = (Decimal('100') - remise_pct) / Decimal('100') if remise_pct > 0 else Decimal('1')
+
             for l in bl.lignes.all():
+                prix = Decimal(str(l.prixU_snapshot or 0))  # prix du BL, pas le prix actuel du produit
+                if coef != 1:
+                    prix = (prix * coef).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
                 LigneFacture.objects.create(
                     facture=facture,
                     produit=l.produit,
                     designation=l.produit.designation,
                     quantite=l.quantite,
-                    prixU_snapshot=l.prixU_snapshot,  # Utiliser le prix du BL, pas le prix actuel du produit
+                    prixU_snapshot=prix,
                 )
 
             facture.recompute_totals()
@@ -1650,7 +1728,7 @@ class FactureViewSet(TenantFilterMixin, viewsets.ModelViewSet):
 
         except Exception as e:
             logger.exception('Erreur lors de la création de facture depuis BL: %s', e)
-            return Response({'detail': f'Erreur: {str(e)}'}, status=500)
+            return Response({'detail': "La facture n'a pas pu être créée. Réessayez ; si le problème continue, contactez le support."}, status=500)
 
     @action(detail=True, methods=['get'])
     def printable(self, request, pk=None):
@@ -3423,10 +3501,19 @@ class VenteViewSet(TenantFilterMixin, viewsets.ModelViewSet):
                 txt = ', '.join(f"{x['designation']} ({x['stock']} disponible(s), {x['demande']} demandé(s))" for x in insuffisants)
                 return Response({'detail': f"Stock insuffisant dans {depot.name} : {txt}", 'lignes': insuffisants}, status=400)
 
+            # Promotions épuisées (« Usage max » / « Usage par client ») : la vente ne peut pas
+            # être finalisée avec ce prix promotionnel
+            epuisees = vente.promotions_epuisees(vente.lignes.select_related('promotion'))
+            if epuisees:
+                return Response({'detail': epuisees[0].message_usage_epuise(vente.client_id),
+                                 'promotion': epuisees[0].pk}, status=400)
+
             vente.statut = 'completed'
             vente.save()
             # Hors crédit : le client paie à la validation (pas de champ « montant reçu » sur le PC)
             vente.enregistrer_paiement_validation(request.user if request.user.is_authenticated else None)
+            # Compteur d'utilisation des promotions (idempotent : une fois par vente)
+            vente.enregistrer_usage_promotions()
 
             try:
                 for ligne in lignes:
@@ -4405,7 +4492,14 @@ class PaiementVenteViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # Vérifier que la vente existe
+            # Vérifier que la vente existe (« mobile_12 » = vente d'un livreur : réglée par
+            # /API/distribution/ventes/encaisser/ ; avant : erreur serveur 500 ici)
+            if not str(request.data.get('vente')).strip().isdigit():
+                return Response(
+                    {'error': "Vente du livreur : enregistrez le règlement depuis la vente du livreur "
+                              "(/API/distribution/ventes/encaisser/)."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             try:
                 vente = Vente.objects.get(id=request.data.get('vente'))
             except Vente.DoesNotExist:
@@ -4489,7 +4583,15 @@ class SystemConfigView(APIView):
             return Response({'error': str(e)}, status=500)
 
     def put(self, request):
-        """Update system configuration"""
+        """Update system configuration (administrateurs seulement)"""
+        # Lecture (GET) : tout utilisateur connecté (le téléphone lit les coordonnées de la
+        # société). Modification : administrateur du bureau seulement. Avant : n'importe quel
+        # compte connecté, y compris un livreur, pouvait changer les paramètres de l'entreprise.
+        from .securite_encaissements import livreur_connecte
+        user = request.user
+        if not (user.is_superuser or (user.is_staff and livreur_connecte(user) is None)):
+            return Response({'error': "Seul un administrateur peut modifier les paramètres."},
+                            status=status.HTTP_403_FORBIDDEN)
         try:
             company = self._company_utilisateur(request)
             cfg = SystemConfig.get_solo(company)
@@ -5807,8 +5909,9 @@ class PromotionViewSet(TenantFilterMixin, viewsets.ModelViewSet):
             date_fin__gte=now
         )
 
+        client_id = request.query_params.get('client_id') or None
         for promo in promotions:
-            if promo.is_applicable_to_product(produit):
+            if promo.is_applicable_to_product(produit) and not promo.usage_epuise(client_id):
                 promotions_applicables.append(promo)
 
         serializer = PromotionListSerializer(promotions_applicables, many=True)
@@ -5884,10 +5987,14 @@ class PromotionViewSet(TenantFilterMixin, viewsets.ModelViewSet):
         print(f"  Is staff: {self.request.user.is_staff}")
         print(f"  Request company: {getattr(self.request, 'company', None)}")
 
-        # Trouver les promotions applicables - SANS filtre company pour debug
+        # Promotions applicables : celles de l'entreprise du PRODUIT + celles sans entreprise.
+        # (Avant : toutes les entreprises, « pour debug » : la promo d'une société s'appliquait
+        # aux ventes d'une autre.)
         # Les promotions actives sont applicables même si date_debut est dans le futur
         # (activation manuelle anticipée). Seule la date_fin doit être respectée.
+        from django.db.models import Q as _Q
         promotions = Promotion.objects.filter(
+            _Q(company_id=produit.company_id) | _Q(company__isnull=True),
             statut='active',
             date_fin__gte=now
         ).order_by('-priorite')
@@ -5921,8 +6028,10 @@ class PromotionViewSet(TenantFilterMixin, viewsets.ModelViewSet):
                 rejets.append(f"  ✗ quantite_minimum={promo.quantite_minimum} > quantite={quantite}")
                 continue
 
-            # Vérifier limite d'usage
-            if promo.usage_maximum and promo.usage_actuel >= promo.usage_maximum:
+            # Vérifier les limites d'usage (« Usage max » et « Usage par client ») :
+            # une promotion épuisée ne s'applique plus
+            if promo.usage_epuise(client_id or None):
+                rejets.append("  ✗ usage maximum (global ou par client) atteint")
                 continue
 
             # Calculer le prix avec cette promo

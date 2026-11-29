@@ -2,12 +2,15 @@ from django import forms
 from django.contrib.auth.models import User, Group
 
 class UserAdminForm(forms.ModelForm):
-    password = forms.CharField(widget=forms.PasswordInput, required=False)
+    # Champ hors modèle : jamais recopié tel quel dans user.password (sinon le hash
+    # serait écrasé par une chaîne vide en modification). La vue appelle set_password()
+    # uniquement si un nouveau mot de passe est saisi.
+    password = forms.CharField(widget=forms.PasswordInput, required=False, label='Mot de passe')
     groups = forms.ModelMultipleChoiceField(queryset=Group.objects.all(), required=False, widget=forms.SelectMultiple(attrs={'class': 'form-control'}))
 
     class Meta:
         model = User
-        fields = ['username', 'email', 'first_name', 'last_name', 'is_active', 'is_staff', 'password', 'groups']
+        fields = ['username', 'email', 'first_name', 'last_name', 'is_active', 'is_staff', 'groups']
         widgets = {
             'username': forms.TextInput(attrs={'class': 'form-control'}),
             'email': forms.EmailInput(attrs={'class': 'form-control'}),

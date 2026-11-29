@@ -178,8 +178,15 @@
       });
   }
 
+  // Les écouteurs sont posés sur document (le script n'est chargé qu'une fois) : ils doivent
+  // ignorer les autres pages, qui ont aussi un #btn / #table-content (ex. Catégories :
+  // « Ajouter » y déclenchait l'alerte « Le libelle est obligatoire » du formulaire fournisseur).
+  function surPageFournisseur(){ return !!document.getElementById('tfourni'); }
+
   function bind(){
-    $(document).off('click', '#btn').on('click', '#btn', function(){
+    $(document).off('click.fournisseur');
+    $(document).on('click.fournisseur', '#btn', function(){
+      if(!surPageFournisseur()) return;
       const { $id } = els();
       const id = $id.val();
       if(id){
@@ -188,10 +195,12 @@
         createFournisseur();
       }
     });
-    $(document).off('click', '#table-content .btn-delete').on('click', '#table-content .btn-delete', function(){
+    $(document).on('click.fournisseur', '#table-content .btn-delete', function(){
+      if(!surPageFournisseur()) return;
       const id = $(this).data('id'); deleteFournisseur(id);
     });
-    $(document).off('click', '#table-content .btn-edit').on('click', '#table-content .btn-edit', function(){
+    $(document).on('click.fournisseur', '#table-content .btn-edit', function(){
+      if(!surPageFournisseur()) return;
       const id = $(this).data('id'); editFournisseur(id);
     });
   }

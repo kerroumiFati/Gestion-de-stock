@@ -103,6 +103,16 @@ def _trouver_produit(entree, produits_qs, cache):
     return trouves[0], None
 
 
+def stock_theorique(session, produit):
+    """Stock theorique d'un produit pour une session : stock DU DEPOT inventorie
+    (Produit.quantite = total de tous les depots, vans compris, ne convient pas).
+    Sans depot sur la session, on retombe sur le total produit."""
+    if session.warehouse_id:
+        from .stock_utils import stock_depot
+        return stock_depot(produit, session.warehouse) or 0
+    return produit.quantite or 0
+
+
 def saisir_en_masse(session, entrees, request):
     """
     Enregistre en une fois des quantites comptees.
@@ -162,7 +172,7 @@ def saisir_en_masse(session, entrees, request):
                 if quantite is None:
                     rapport['inchangees'] += 1
                     continue
-                InventoryLine.objects.create(session=session, produit=produit, snapshot_qty=produit.quantite or 0,
+                InventoryLine.objects.create(session=session, produit=produit, snapshot_qty=stock_theorique(session, produit),
                                              counted_qty=quantite, counted_by=request.user, counted_at=maintenant)
                 rapport['creees'] += 1
             elif ligne.counted_qty == quantite:
@@ -210,7 +220,7 @@ def _elements_export(session, request):
         elements.append({
             'produit': p,
             'categorie': p.categorie.get_full_path() if p.categorie_id else '',
-            'theorique': l.snapshot_qty if l is not None else (p.quantite or 0),
+            'theorique': l.snapshot_qty if l is not None else stock_theorique(session, p),
             'compte': l.counted_qty if l is not None else None,
             'ecart': l.get_variance() if l is not None else None,
             'compte_par': l.counted_by.username if l is not None and l.counted_by_id else '',
